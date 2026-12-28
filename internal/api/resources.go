@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"ntfy-manager/internal/manager"
 	"ntfy-manager/internal/ntfy"
@@ -372,6 +373,9 @@ func (s *Server) updateTopic(w http.ResponseWriter, r *http.Request) error {
 		PublicRead   *bool                  `json:"public_read"`
 		PublicWrite  *bool                  `json:"public_write"`
 		DirectWrite  *string                `json:"direct_write"`
+		// DefaultTemplateID: null or "" for none.
+		DefaultTemplateID optional[string] `json:"default_template_id"`
+		RequireTemplate   *bool            `json:"require_template"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		return err
@@ -391,11 +395,24 @@ func (s *Server) updateTopic(w http.ResponseWriter, r *http.Request) error {
 	}
 	ctx := r.Context()
 	id := r.PathValue("id")
+	if tplID := emptyToNil(in.DefaultTemplateID); tplID != nil {
+		var usable bool
+		err := s.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM templates WHERE id::text = $1 AND (topic_id IS NULL OR topic_id::text = $2))`, *tplID, id).Scan(&usable)
+		if err != nil {
+			return err
+		}
+		if !usable {
+			return bad("the default template must be a shared template or one of this topic's own")
+		}
+	}
 	tag, err := s.Pool.Exec(ctx, `UPDATE topics SET name = COALESCE($2, name), description = COALESCE($3, description),
 		owner = COALESCE($4, owner), status = COALESCE($5, status), default_title = COALESCE($6, default_title),
-		sender = CASE WHEN $7 THEN $8::jsonb ELSE sender END, public_write = COALESCE($9, public_write), updated_at = now()
+		sender = CASE WHEN $7 THEN $8::jsonb ELSE sender END, public_write = COALESCE($9, public_write),
+		default_template_id = CASE WHEN $10 THEN $11::uuid ELSE default_template_id END,
+		require_template = COALESCE($12, require_template), updated_at = now()
 		WHERE id = $1 AND status <> 'deleting'`,
-		id, in.Name, in.Description, in.Owner, in.Status, in.DefaultTitle, in.Sender.Set, in.Sender.Value, in.PublicWrite)
+		id, in.Name, in.Description, in.Owner, in.Status, in.DefaultTitle, in.Sender.Set, in.Sender.Value, in.PublicWrite,
+		in.DefaultTemplateID.Set, emptyToNil(in.DefaultTemplateID), in.RequireTemplate)
 	if err != nil {
 		return err
 	}
@@ -978,4 +995,172 @@ func (s *Server) adopt(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	return ok(w, map[string]any{"user": u, "changes": notes})
+}
+
+// ---- message templates ----
+
+type templateInput struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	TopicID     string          `json:"topic_id"`
+	Syntax      string          `json:"syntax"`
+	Title       string          `json:"title"`
+	Message     string          `json:"message"`
+	Priority    string          `json:"priority"`
+	Tags        string          `json:"tags"`
+	Click       string          `json:"click"`
+	Icon        string          `json:"icon"`
+	Attach      string          `json:"attach"`
+	Actions     string          `json:"actions"`
+	Markdown    bool            `json:"markdown"`
+	Variables   json.RawMessage `json:"variables"`
+	Sample      json.RawMessage `json:"sample"`
+	Enabled     *bool           `json:"enabled"`
+}
+
+// template turns the request body into a template and checks it.
+func (in *templateInput) template() (*store.Template, error) {
+	t := &store.Template{Name: strings.ToLower(strings.TrimSpace(in.Name)), Description: strings.TrimSpace(in.Description),
+		Syntax: in.Syntax, Title: in.Title, Message: in.Message, Priority: in.Priority, Tags: in.Tags, Click: in.Click,
+		Icon: in.Icon, Attach: in.Attach, Actions: in.Actions, Markdown: in.Markdown, Variables: in.Variables, Sample: in.Sample,
+		Enabled: in.Enabled == nil || *in.Enabled}
+	if in.TopicID != "" {
+		t.TopicID = &in.TopicID
+	}
+	if t.Syntax == "" {
+		t.Syntax = "simple"
+	}
+	if len(t.Variables) == 0 || string(t.Variables) == "null" {
+		t.Variables = json.RawMessage("[]")
+	}
+	if len(t.Sample) == 0 || string(t.Sample) == "null" {
+		t.Sample = json.RawMessage("{}")
+	}
+	if err := publish.ValidateTemplate(t); err != nil {
+		return nil, bad(err.Error())
+	}
+	return t, nil
+}
+
+func (s *Server) loadTemplate(ctx context.Context, id string) (*store.Template, error) {
+	return store.One[store.Template](ctx, s.Pool, store.TemplateSelect+" WHERE tp.id::text = $1", id)
+}
+
+func (s *Server) listTemplates(w http.ResponseWriter, r *http.Request) error {
+	rows, err := store.Many[store.Template](r.Context(), s.Pool, store.TemplateSelect+" ORDER BY tp.topic_id IS NOT NULL, lower(tp.name)")
+	if err != nil {
+		return err
+	}
+	return ok(w, rows)
+}
+
+func (s *Server) getTemplate(w http.ResponseWriter, r *http.Request) error {
+	t, err := s.loadTemplate(r.Context(), r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	return ok(w, t)
+}
+
+func (s *Server) saveTemplate(w http.ResponseWriter, r *http.Request, id string) error {
+	var in templateInput
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	t, err := in.template()
+	if err != nil {
+		return err
+	}
+	ctx := r.Context()
+	if t.TopicID != nil {
+		var exists bool
+		if err := s.Pool.QueryRow(ctx, "SELECT EXISTS (SELECT 1 FROM topics WHERE id::text = $1 AND status <> 'deleting')", *t.TopicID).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			return bad("the topic does not exist")
+		}
+	}
+	action := "template.update"
+	if id == "" {
+		action = "template.create"
+		err = s.Pool.QueryRow(ctx, `INSERT INTO templates (name, description, topic_id, syntax, title, message, priority, tags, click, icon,
+			attach, actions, markdown, variables, sample, enabled)
+			VALUES ($1, $2, $3::uuid, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING id`,
+			t.Name, t.Description, t.TopicID, t.Syntax, t.Title, t.Message, t.Priority, t.Tags, t.Click, t.Icon,
+			t.Attach, t.Actions, t.Markdown, t.Variables, t.Sample, t.Enabled).Scan(&id)
+	} else {
+		var tag pgconn.CommandTag
+		tag, err = s.Pool.Exec(ctx, `UPDATE templates SET name = $2, description = $3, topic_id = $4::uuid, syntax = $5, title = $6,
+			message = $7, priority = $8, tags = $9, click = $10, icon = $11, attach = $12, actions = $13, markdown = $14,
+			variables = $15, sample = $16, enabled = $17, updated_at = now() WHERE id::text = $1`,
+			id, t.Name, t.Description, t.TopicID, t.Syntax, t.Title, t.Message, t.Priority, t.Tags, t.Click, t.Icon,
+			t.Attach, t.Actions, t.Markdown, t.Variables, t.Sample, t.Enabled)
+		if err == nil && tag.RowsAffected() == 0 {
+			return store.ErrNotFound
+		}
+		if err == nil {
+			// A template that moved to another topic can no longer be a different topic's default.
+			_, err = s.Pool.Exec(ctx, `UPDATE topics SET default_template_id = NULL
+				WHERE default_template_id::text = $1 AND $2::uuid IS NOT NULL AND id <> $2::uuid`, id, t.TopicID)
+		}
+	}
+	if store.IsUnique(err) {
+		return bad("a template with that name already exists there")
+	}
+	if err != nil {
+		return err
+	}
+	saved, err := s.loadTemplate(ctx, id)
+	if err != nil {
+		return err
+	}
+	store.Audit(ctx, s.Pool, s.actor(r), action, "template", saved.ID, saved.Name, store.ResultOK,
+		map[string]any{"syntax": saved.Syntax, "enabled": saved.Enabled, "topic": saved.TopicName})
+	return ok(w, saved)
+}
+
+func (s *Server) createTemplate(w http.ResponseWriter, r *http.Request) error {
+	return s.saveTemplate(w, r, "")
+}
+
+func (s *Server) updateTemplate(w http.ResponseWriter, r *http.Request) error {
+	return s.saveTemplate(w, r, r.PathValue("id"))
+}
+
+func (s *Server) deleteTemplate(w http.ResponseWriter, r *http.Request) error {
+	ctx := r.Context()
+	t, err := s.loadTemplate(ctx, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	if _, err := s.Pool.Exec(ctx, "DELETE FROM templates WHERE id = $1", t.ID); err != nil {
+		return err
+	}
+	store.Audit(ctx, s.Pool, s.actor(r), "template.delete", "template", t.ID, t.Name, store.ResultOK, nil)
+	return ok(w, map[string]any{"deleted": true})
+}
+
+// previewTemplate renders a template that may not be saved yet, so the editor can show the
+// result while typing. Nothing is sent or stored.
+func (s *Server) previewTemplate(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		Template templateInput  `json:"template"`
+		Input    map[string]any `json:"input"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	if in.Template.Name == "" {
+		in.Template.Name = "preview"
+	}
+	t, err := in.Template.template()
+	if err != nil {
+		return ok(w, map[string]any{"error": err.Error()})
+	}
+	rendered, err := publish.RenderTemplate(t, in.Input)
+	if err != nil {
+		return ok(w, map[string]any{"error": err.Error()})
+	}
+	return ok(w, map[string]any{"rendered": rendered})
 }

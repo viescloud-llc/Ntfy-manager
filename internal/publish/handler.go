@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -294,6 +295,25 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request, m *Message, js
 		return
 	}
 
+	if m.Control == "" && !m.UnifiedPush {
+		tpl, status, err := h.resolveTemplate(ctx, r, topic)
+		if err != nil {
+			if status == http.StatusInternalServerError {
+				h.internal(w, reject, err)
+			} else {
+				reject(status, store.ResultRejected, err.Error(), nil)
+			}
+			return
+		}
+		if tpl != nil {
+			detail["template"] = tpl.Name
+			if err := applyTemplate(r, tpl, body, jsonMode, m); err != nil {
+				reject(http.StatusBadRequest, store.ResultRejected, fmt.Sprintf("template %q: %v", tpl.Name, err), map[string]any{"template": tpl.Name})
+				return
+			}
+		}
+	}
+
 	rules, err := store.Many[store.Rule](ctx, h.Pool, store.RuleSelect+` WHERE r.enabled
 		AND (r.topic_id IS NULL OR r.topic_id = $1) AND (r.publisher_id IS NULL OR r.publisher_id = $2::uuid)
 		ORDER BY r.position, r.created_at`, topic.ID, pubID)
@@ -411,4 +431,54 @@ func clip(s string, n int) string {
 		return s
 	}
 	return strings.ToValidUTF8(s[:n], "") + "…"
+}
+
+// resolveTemplate decides which of the manager's templates, if any, shapes this message. A name
+// the manager does not know is left for ntfy, which has templates of its own, unless the topic
+// only accepts the manager's templates.
+func (h *Handler) resolveTemplate(ctx context.Context, r *http.Request, topic *store.Topic) (*store.Template, int, error) {
+	choice, name := templateRequest(r)
+	var tpl *store.Template
+	var err error
+	switch choice {
+	case templateNamed:
+		// A template of this topic comes before a shared one with the same name.
+		tpl, err = store.One[store.Template](ctx, h.Pool, store.TemplateSelect+` WHERE lower(tp.name) = $1 AND tp.enabled
+			AND (tp.topic_id IS NULL OR tp.topic_id = $2) ORDER BY tp.topic_id IS NULL LIMIT 1`, name, topic.ID)
+	case templateNone:
+		if topic.DefaultTemplateID != nil {
+			tpl, err = store.One[store.Template](ctx, h.Pool, store.TemplateSelect+` WHERE tp.id = $1 AND tp.enabled
+				AND (tp.topic_id IS NULL OR tp.topic_id = $2)`, *topic.DefaultTemplateID, topic.ID)
+		}
+	}
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return nil, http.StatusInternalServerError, err
+	}
+	if tpl == nil && topic.RequireTemplate {
+		if choice == templateNamed {
+			return nil, http.StatusBadRequest, fmt.Errorf("this topic has no template named %q, and only accepts messages sent with one of its templates", name)
+		}
+		return nil, http.StatusBadRequest, errors.New("this topic only accepts messages sent with a template: add ?template=<name>")
+	}
+	return tpl, 0, nil
+}
+
+// applyTemplate replaces the content of a parsed message with what the template makes of the
+// values in the request.
+func applyTemplate(r *http.Request, tpl *store.Template, body []byte, jsonMode bool, m *Message) error {
+	input, err := TemplateInput(r.URL.Query(), body)
+	if err != nil {
+		return err
+	}
+	rendered, err := RenderTemplate(tpl, input)
+	if err != nil {
+		return err
+	}
+	// The body carried values, not a message, an upload or a payload for ntfy's own templating.
+	m.Template, m.Body, m.BodyOpaque, m.Upload = "", nil, false, false
+	if !jsonMode {
+		m.Text = strings.ReplaceAll(param(r, "message"), `\n`, "\n")
+	}
+	rendered.Apply(m)
+	return nil
 }

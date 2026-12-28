@@ -106,6 +106,50 @@ export interface Topic {
   public_read_error: string;
   public_write: boolean;
   direct_write: "off" | "users" | "everyone";
+  default_template_id: string | null;
+  require_template: boolean;
+}
+
+export interface TemplateVariable {
+  name: string;
+  required: boolean;
+  default: string;
+  description: string;
+}
+
+export interface Template {
+  id: string;
+  name: string;
+  description: string;
+  /** null for a template every topic can use. */
+  topic_id: string | null;
+  topic_name: string | null;
+  syntax: "simple" | "advanced";
+  title: string;
+  message: string;
+  priority: string;
+  tags: string;
+  click: string;
+  icon: string;
+  attach: string;
+  actions: string;
+  markdown: boolean;
+  variables: TemplateVariable[];
+  sample: Record<string, unknown>;
+  enabled: boolean;
+  created_at: string;
+}
+
+export interface Rendered {
+  title: string;
+  message: string;
+  priority: number;
+  tags: string[];
+  click: string;
+  icon: string;
+  attach: string;
+  actions: string;
+  markdown: boolean;
 }
 
 export interface Grant {

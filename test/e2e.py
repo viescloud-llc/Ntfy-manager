@@ -511,6 +511,101 @@ def main():
     acts = {e["action"] for e in audit(limit=200)}
     check("audit log has direct write changes", {"grant.direct_write", "topic.direct_write"} <= acts, sorted(acts))
 
+    # --- message templates ---
+    tt = want("create topic for templates", api("POST", "/api/topics", {"name": "Template Board"}), 200)
+    made = want("create template publisher", api("POST", "/api/publishers", {"name": "Tpl Bot"}), 200)
+    tkey = made["key"]
+    want("allow template publisher", api("PUT", "/api/permissions", {"publisher_id": made["publisher"]["id"], "topic_id": tt["id"]}), 200)
+
+    def last_message(topic=None):
+        topic = topic or tt["ntfy_name"]
+        req = urllib.request.Request(f"{NTFY}/{topic}/json?poll=1&since=all", headers=basic(NTFY_USER, NTFY_PASS))
+        with plain.open(req, timeout=30) as resp:
+            lines = [json.loads(line) for line in resp.read().decode().splitlines() if line.strip()]
+        return [m for m in lines if m.get("event") == "message"][-1]
+
+    def tsend(query="", body=None, headers=None, raw=None):
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        return call(plain, "POST", f"{PUBLISH}/{tt['ntfy_name']}{query}", headers={**bearer(tkey), **(headers or {})}, raw=data)
+
+    simple = {"name": "service-alert", "syntax": "simple", "title": "{{service}} is {{status}}", "message": "{{details}}",
+              "priority": "{{level}}", "tags": "bell, {{service}}",
+              "variables": [{"name": "service", "required": True}, {"name": "status", "default": "unknown"},
+                            {"name": "details", "default": "No details."}],
+              "sample": {"service": "db-01", "status": "down"}}
+    want("template name is checked", api("POST", "/api/templates", {**simple, "name": "Bad Name"}), 400)
+    want("reserved template name refused", api("POST", "/api/templates", {**simple, "name": "yes"}), 400)
+    want("broken advanced template refused", api("POST", "/api/templates", {"name": "broken", "syntax": "advanced", "title": "{{.x"}), 400)
+    shared = want("create shared template", api("POST", "/api/templates", simple), 200)
+    check("template is shared and enabled", shared["topic_id"] is None and shared["enabled"], shared)
+    want("duplicate template name refused", api("POST", "/api/templates", simple), 400)
+    pv = want("preview a template", api("POST", "/api/templates/preview", {"template": simple, "input": simple["sample"]}), 200)
+    check("preview renders", pv["rendered"]["title"] == "db-01 is down" and pv["rendered"]["message"] == "No details.", pv)
+    pv = want("preview with a missing value", api("POST", "/api/templates/preview", {"template": simple, "input": {}}), 200)
+    check("preview reports the missing value", "service" in pv.get("error", ""), pv)
+
+    want("publish with a template", tsend("?template=service-alert", {"service": "db", "status": "down", "details": "disk full", "level": "high"}), 200)
+    got = last_message()
+    check("template built the notification", got.get("title") == "db is down" and got["message"] == "disk full" and got.get("priority") == 4
+          and got.get("tags") == ["bell", "db"], got)
+    rejected = want("missing required value is refused", tsend("?template=service-alert", {"status": "down"}), 400)
+    check("refusal names the value", "service" in rejected["error"], rejected)
+    want("values as query parameters", tsend("?template=service-alert&service=web"), 200)
+    got = last_message()
+    check("defaults fill in the rest", got.get("title") == "web is unknown" and got["message"] == "No details.", got)
+    want("template named in a header", tsend("", {"service": "mail", "status": "slow"}, {"X-Template": "service-alert"}), 200)
+    check("header form works", last_message().get("title") == "mail is slow")
+    want("template with the JSON publish format", call(plain, "POST", f"{PUBLISH}/?template=service-alert", headers=bearer(tkey),
+         raw=json.dumps({"topic": tt["ntfy_name"], "service": "api", "status": "up"}).encode()), 200)
+    check("JSON publish format works", last_message().get("title") == "api is up")
+    entry = next(e for e in audit(action="publish", limit=20) if e["target_id"] == tt["id"] and e["result"] == "ok")
+    check("audit entry names the template", entry["detail"].get("template") == "service-alert", entry)
+
+    clamp = want("priority cap on the template topic", api("POST", "/api/rules", {"name": "tpl cap", "type": "max_priority", "topic_id": tt["id"],
+                 "config": {"max": 3, "mode": "clamp"}}), 200)
+    want("publish above the cap", tsend("?template=service-alert", {"service": "db", "level": "urgent"}), 200)
+    check("rules apply to the rendered message", last_message().get("priority", 3) == 3, last_message())
+    want("remove the cap", api("DELETE", f"/api/rules/{clamp['id']}"), 200)
+
+    own = want("create a topic's own template", api("POST", "/api/templates", {**simple, "topic_id": tt["id"], "title": "TOPIC {{service}}"}), 200)
+    want("publish with the same name", tsend("?template=service-alert", {"service": "db"}), 200)
+    check("the topic's own template wins", last_message().get("title") == "TOPIC db")
+    want("another topic cannot default to it", api("PATCH", f"/api/topics/{t2['id']}", {"default_template_id": own["id"]}), 400)
+
+    advanced = want("create advanced template", api("POST", "/api/templates", {"name": "build", "syntax": "advanced",
+                    "title": "{{.repo | upper}}{{if .failed}} FAILED{{end}}",
+                    "message": "{{range .commits}}- {{.msg}}{{\"\\n\"}}{{end}}{{.missing}}",
+                    "priority": "{{if .failed}}urgent{{end}}"}), 200)
+    t = want("make it the topic's default", api("PATCH", f"/api/topics/{tt['id']}", {"default_template_id": advanced["id"]}), 200)
+    check("default template recorded", t["default_template_id"] == advanced["id"] and not t["require_template"], t)
+    want("publish values only", tsend("", {"repo": "app", "failed": True, "commits": [{"msg": "one"}, {"msg": "two"}]}), 200)
+    got = last_message()
+    check("default template applied", got.get("title") == "APP FAILED" and got["message"] == "- one\n- two" and got.get("priority") == 5, got)
+    want("opt out of the default", tsend("?template=no", raw=b"plain text"), 200)
+    check("plain message passes when not enforced", last_message()["message"] == "plain text")
+    want("another template can still be named", tsend("?template=service-alert", {"service": "db"}), 200)
+    check("named template beats the default", last_message().get("title") == "TOPIC db")
+
+    t = want("enforce templates on the topic", api("PATCH", f"/api/topics/{tt['id']}", {"require_template": True}), 200)
+    check("enforcement recorded", t["require_template"] and t["default_template_id"] == advanced["id"], t)
+    want("opting out is refused", tsend("?template=no", raw=b"plain text"), 400)
+    want("unknown template is refused", tsend("?template=nope", {"a": 1}), 400)
+    want("ntfy's inline templating is refused", tsend("?template=yes&title={{.a}}", {"a": 1}), 400)
+    want("the default still works", tsend("", {"repo": "lib"}), 200)
+    check("enforced default applied", last_message().get("title") == "LIB")
+    want("disable the default template", api("PUT", f"/api/templates/{advanced['id']}", {**advanced, "enabled": False}), 200)
+    want("a disabled template is not used", tsend("", {"repo": "lib"}), 400)
+    want("delete the default template", api("DELETE", f"/api/templates/{advanced['id']}"), 200)
+    t = want("topic after template deletion", api("GET", f"/api/topics/{tt['id']}"), 200)["topic"]
+    check("default is cleared with the template", t["default_template_id"] is None, t)
+    want("stop enforcing", api("PATCH", f"/api/topics/{tt['id']}", {"require_template": False}), 200)
+    want("plain messages work again", tsend("", raw=b"back to normal"), 200)
+    check("plain message delivered", last_message()["message"] == "back to normal")
+    listed = want("list templates", api("GET", "/api/templates"), 200)
+    check("both remaining templates are listed", sorted(x["topic_id"] is None for x in listed) == [False, True], listed)
+    acts = {e["action"] for e in audit(limit=200)}
+    check("audit log has template changes", {"template.create", "template.update", "template.delete"} <= acts, sorted(acts))
+
     # --- deletion ---
     want("grant again", api("PUT", "/api/grants", {"user_id": alice["id"], "topic_id": topic["id"]}), 200)
     stream = Stream(topic["ntfy_name"], auth)

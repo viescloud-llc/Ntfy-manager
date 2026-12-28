@@ -77,3 +77,18 @@ Agreed with the owner on 2026-12-27, before implementation started.
 - Direct messages are invisible to the manager: no rules, sender label or audit entry. This is a deliberate, owner-requested exception to "only the manager writes".
 - Direct write needs a read grant (it is read-write); there is no write-only-for-a-user option.
 - Migration `0004_direct_write.sql`.
+
+## Message templates (2026-12-28)
+
+- Owner asked for templates where a publisher sends minimal values; consulted first, then answered: support both own scripts and third-party webhooks, a per-topic flag to enforce templates, and both shared and per-topic templates.
+- Rendered in the manager (`internal/publish/template.go`), not by ntfy, so rules and sender labels see the finished message. Table `templates`, migration `0005_templates.sql`; topics got `default_template_id` and `require_template`.
+- Two syntaxes: `simple` (`{{name}}`, dotted paths) and `advanced` (Go text/template with a small safe function set, missing values print nothing). Limits: 16 KB per field source, 1 MB input, 64 KB per rendered field.
+- Called ntfy-style: `?template=<name>` / `X-Template`. Values = query params, overridden by a JSON object body; text body becomes `message`. Template output overrides header/param values only where non-empty.
+- Lookup: topic's own template by name, then shared. No name → topic default. `template=no|none` opts out. Unknown names and `template=yes` pass through to ntfy unless the topic requires templates (then 400).
+- Errors (missing required value, render error) reject with 400; audit detail carries `template`, never the values.
+- Preview endpoint `POST /api/templates/preview` renders unsaved templates for the editor.
+- Not built (offered as later): starter templates for GitHub/Grafana/etc., version history, restricting templates per publisher.
+
+## Browser checks
+
+- Playwright scripts live in the session scratchpad and are lost between sessions; a throwaway stack needs ntfy too because the setup wizard requires a connection. Inputs are `width: 100%`, so side-by-side inputs in a `.row` need explicit flex styles.

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { api, get, type General, type Grant, type Meta, type Permission, type Publisher, type Sender, type SubscribeInfo, type Topic, type User } from "../api";
+import { api, get, type General, type Grant, type Meta, type Permission, type Publisher, type Sender, type SubscribeInfo, type Template, type Topic, type User } from "../api";
 import { Badge, Card, Check, CopyButton, Field, Form, Loading, Modal, Page, SenderEditor, describeSender, useAction, useConfirmedDelete, useToast, when } from "../ui";
 
 export const useMeta = () => useQuery({ queryKey: ["meta"], queryFn: () => get<Meta>("/meta"), staleTime: Infinity });
@@ -114,6 +114,7 @@ export function TopicDetail() {
   const users = useQuery({ queryKey: ["users"], queryFn: () => get<User[]>("/users") });
   const publishers = useQuery({ queryKey: ["publishers"], queryFn: () => get<Publisher[]>("/publishers") });
   const general = useQuery({ queryKey: ["settings", "general"], queryFn: () => get<General>("/settings/general") });
+  const templateList = useQuery({ queryKey: ["templates"], queryFn: () => get<Template[]>("/templates") });
   const [editing, setEditing] = useState(false);
   const [userID, setUserID] = useState("");
   const [publisherID, setPublisherID] = useState("");
@@ -228,6 +229,19 @@ export function TopicDetail() {
             <dd>{describeSender(topic.sender, `Global default (${describeSender(general.data?.sender)})`)}</dd>
             <dt>Title when none is sent</dt>
             <dd>{topic.default_title ? `"${topic.name}"` : "ntfy's default (the topic name above)"}</dd>
+            <dt>Template</dt>
+            <dd>
+              {topic.default_template_id ? (
+                <>
+                  <span className="mono">{templateList.data?.find((t) => t.id === topic.default_template_id)?.name ?? "…"}</span> by default
+                </>
+              ) : (
+                "No default"
+              )}
+              {topic.require_template && "; plain messages are refused"}
+              {" · "}
+              <Link to="/templates">Templates</Link>
+            </dd>
             <dt>Created</dt>
             <dd>{when(topic.created_at)}</dd>
           </dl>
@@ -458,13 +472,24 @@ function EditTopic({ topic, onClose }: { topic: Topic; onClose: () => void }) {
   const [owner, setOwner] = useState(topic.owner);
   const [defaultTitle, setDefaultTitle] = useState(topic.default_title);
   const [sender, setSender] = useState<Sender | null>(topic.sender);
+  const templates = useQuery({ queryKey: ["templates"], queryFn: () => get<Template[]>("/templates") });
+  const [templateID, setTemplateID] = useState(topic.default_template_id ?? "");
+  const [requireTemplate, setRequireTemplate] = useState(topic.require_template);
   return (
     <Modal title="Edit topic" onClose={onClose} wide>
       <Form
         submit="Save"
         onCancel={onClose}
         onSubmit={async () => {
-          await api("PATCH", `/topics/${topic.id}`, { name, description, owner, default_title: defaultTitle, sender });
+          await api("PATCH", `/topics/${topic.id}`, {
+            name,
+            description,
+            owner,
+            default_title: defaultTitle,
+            sender,
+            default_template_id: templateID || null,
+            require_template: requireTemplate,
+          });
           onClose();
         }}
       >
@@ -481,6 +506,29 @@ function EditTopic({ topic, onClose }: { topic: Topic; onClose: () => void }) {
           <Check checked={defaultTitle} onChange={setDefaultTitle}>
             Use the topic name as the title when a message has none
             <div className="hint">Otherwise the ntfy app shows the long random topic name.</div>
+          </Check>
+        </div>
+        <Field
+          label="Default template"
+          hint="Used when a publisher names no template, so they only send the values. A publisher can still pick another with ?template=<name>, or send a plain message with ?template=no."
+        >
+          <select value={templateID} onChange={(e) => setTemplateID(e.target.value)}>
+            <option value="">None</option>
+            {(templates.data ?? [])
+              .filter((t) => !t.topic_id || t.topic_id === topic.id)
+              .map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.name}
+                  {t.topic_id ? " (this topic)" : " (shared)"}
+                  {t.enabled ? "" : " (disabled)"}
+                </option>
+              ))}
+          </select>
+        </Field>
+        <div className="field">
+          <Check checked={requireTemplate} onChange={setRequireTemplate}>
+            Only accept messages sent with a template
+            <div className="hint">Plain messages, and templates this manager does not know, are refused on this topic.</div>
           </Check>
         </div>
         <SenderEditor value={sender} onChange={setSender} meta={meta.data} allowInherit inheritLabel="Use the global default" />

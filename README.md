@@ -16,6 +16,7 @@ ntfy runs with all access denied by default. Subscribers get read-only logins fo
 - **Topics:** create topics with long random names, or import existing ones; grant and revoke read access. Revoking ends an open subscription immediately.
 - **Publishers:** API keys (stored hashed) with per-topic permission, expiry, rotation and an on/off switch. A key can belong to a user, who may own several; an owned key publishes to the topics its owner can read unless you switch it to a chosen list.
 - **Publish API:** the same request format as ntfy, including JSON, attachments, actions, templates, scheduled delivery, e-mail and call forwarding, and notification updates.
+- **Templates:** stored message shapes that publishers fill with a few values; shared or per topic, with an optional per-topic default and enforcement.
 - **Rules:** rate limits and quotas, maximum priority, size limits, allowed features, time windows, content filters, IP allowlists and duplicate suppression. Each can apply to everything, a topic, a publisher, or one publisher on one topic.
 - **Sender visibility:** show the publisher as a tag, in the title, in the message, through your own template, or not at all. Set it globally, per topic, per publisher, or per publisher and topic.
 - **Audit log:** append-only record of every publish attempt and every change, with who, what, when, from where and the result. Message content is not recorded unless you switch that on.
@@ -122,6 +123,21 @@ Answers are ntfy's own on success. A refused request gets a JSON error with the 
 - for every user with access to the topic, or for anyone with or without a login: *Direct write to ntfy* on the topic's page.
 
 Messages sent this way never pass through ntfy-manager, so rules, sender labels and the audit log do not apply to them.
+
+**Use message templates.** A template builds the notification from a few values, so a publisher only sends what changes. Create one on the Templates page, which shows a live preview against sample values, then name it when publishing:
+
+```sh
+curl -H "Authorization: Bearer nmk_..." \
+     -d '{"service":"db-01","status":"down"}' \
+     "https://<publish-address>/<topic>?template=service-alert"
+```
+
+- *Values* come from a JSON body, from query parameters (`&service=db-01`), or both; a plain text body is available as `message`. List a value on the template to make it required or give it a default.
+- *Simple* syntax is `{{name}}` placeholders (`{{a.b}}` reaches into nested JSON). *Advanced* syntax is Go templates, as ntfy uses (`{{.name}}`, `{{if}}`, `{{range}}`, and the functions `upper`, `lower`, `title`, `trim`, `trunc`, `replace`, `contains`, `hasPrefix`, `hasSuffix`, `join`, `default`, `toJson`), which suits webhooks whose JSON you cannot change.
+- A template is *shared* by every topic or belongs to *one topic*; a topic's own template wins over a shared one with the same name.
+- A topic can have a *default template* (used when the publisher names none; `?template=no` sends a plain message instead) and can *only accept templates*, which refuses plain messages.
+- Rules and the sender label apply to the finished message. A missing required value or a template error rejects the message; nothing is sent half-filled.
+- A template name the manager does not know is passed on to ntfy, so ntfy's own templates (`template=yes`, `github`, ...) keep working unless the topic only accepts templates.
 
 **Move an existing topic.** Create the topic with *Use an existing ntfy topic name* so subscribers keep their subscription, then switch whatever publishes to it over to a publisher key. Existing ntfy users can be taken over from the Reconcile page.
 

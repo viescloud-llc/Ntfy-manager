@@ -9,6 +9,7 @@ import { UserDetail, Users } from "./pages/Users";
 import { TopicDetail, Topics } from "./pages/Topics";
 import { PublisherDetail, Publishers } from "./pages/Publishers";
 import { Rules } from "./pages/Rules";
+import { Templates } from "./pages/Templates";
 import { Audit } from "./pages/Audit";
 import { Reconcile } from "./pages/Reconcile";
 import { Settings } from "./pages/Settings";
@@ -18,6 +19,7 @@ const nav = [
   ["/users", "Users"],
   ["/topics", "Topics"],
   ["/publishers", "Publishers"],
+  ["/templates", "Templates"],
   ["/rules", "Rules"],
   ["/audit", "Audit log"],
   ["/reconcile", "Reconcile"],
@@ -101,6 +103,7 @@ export function App() {
           <Route path="/topics/:id" element={<TopicDetail />} />
           <Route path="/publishers" element={<Publishers />} />
           <Route path="/publishers/:id" element={<PublisherDetail />} />
+          <Route path="/templates" element={<Templates />} />
           <Route path="/rules" element={<Rules />} />
           <Route path="/audit" element={<Audit />} />
           <Route path="/reconcile" element={<Reconcile />} />

@@ -141,10 +141,44 @@ type Topic struct {
 	// DirectWrite says who may publish on ntfy itself, past the manager: off, users (every user
 	// with access to the topic) or everyone (also people without a login).
 	DirectWrite string `db:"direct_write" json:"direct_write"`
+	// DefaultTemplateID is the template used when a publisher names none; RequireTemplate
+	// refuses messages that do not go through one of the manager's templates.
+	DefaultTemplateID *string `db:"default_template_id" json:"default_template_id"`
+	RequireTemplate   bool    `db:"require_template" json:"require_template"`
 }
+
+// Template turns a few values sent by a publisher into a full notification.
+type Template struct {
+	ID          string          `db:"id" json:"id"`
+	Name        string          `db:"name" json:"name"`
+	Description string          `db:"description" json:"description"`
+	TopicID     *string         `db:"topic_id" json:"topic_id"`
+	Syntax      string          `db:"syntax" json:"syntax"`
+	Title       string          `db:"title" json:"title"`
+	Message     string          `db:"message" json:"message"`
+	Priority    string          `db:"priority" json:"priority"`
+	Tags        string          `db:"tags" json:"tags"`
+	Click       string          `db:"click" json:"click"`
+	Icon        string          `db:"icon" json:"icon"`
+	Attach      string          `db:"attach" json:"attach"`
+	Actions     string          `db:"actions" json:"actions"`
+	Markdown    bool            `db:"markdown" json:"markdown"`
+	Variables   json.RawMessage `db:"variables" json:"variables"`
+	Sample      json.RawMessage `db:"sample" json:"sample"`
+	Enabled     bool            `db:"enabled" json:"enabled"`
+	CreatedAt   time.Time       `db:"created_at" json:"created_at"`
+	UpdatedAt   time.Time       `db:"updated_at" json:"updated_at"`
+	TopicName   *string         `db:"topic_name" json:"topic_name"`
+}
+
+const TemplateSelect = `SELECT tp.id, tp.name, tp.description, tp.topic_id, tp.syntax, tp.title, tp.message, tp.priority, tp.tags,
+	tp.click, tp.icon, tp.attach, tp.actions, tp.markdown, tp.variables, tp.sample, tp.enabled, tp.created_at, tp.updated_at,
+	(SELECT t.name FROM topics t WHERE t.id = tp.topic_id) AS topic_name
+	FROM templates tp`
 
 const TopicColumns = `t.id, t.name, t.ntfy_name, t.description, t.owner, t.origin, t.status, t.default_title,
 	t.sender, t.created_at, t.updated_at, t.public_read, t.public_read_synced, t.public_read_error, t.public_write, t.direct_write,
+	t.default_template_id, t.require_template,
 	(SELECT count(*) FROM grants g WHERE g.topic_id = t.id AND g.status <> 'pending_revoke')::int AS subscribers,
 	(SELECT count(*) FROM publish_permissions p WHERE p.topic_id = t.id)::int AS publishers`
 
