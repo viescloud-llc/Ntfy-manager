@@ -116,6 +116,13 @@ Answers are ntfy's own on success. A refused request gets a JSON error with the 
 - *Public read* lets anyone who knows the topic name subscribe on ntfy without a login. Switching it off refuses new anonymous connections, but ntfy keeps anonymous subscriptions that are already open until they reconnect or ntfy restarts.
 - *Public write* lets anyone who knows the topic name publish through ntfy-manager's publish address without an API key. Rules and the audit log still apply; nobody can ever publish to ntfy directly.
 
+**Allow direct publishing to ntfy.** Normally everything is published through ntfy-manager. Where that does not fit, a topic can accept messages sent straight to the ntfy server:
+
+- for one user: *Allow direct write* next to that user under the topic's Subscribers (or on the user's page);
+- for every user with access to the topic, or for anyone with or without a login: *Direct write to ntfy* on the topic's page.
+
+Messages sent this way never pass through ntfy-manager, so rules, sender labels and the audit log do not apply to them.
+
 **Move an existing topic.** Create the topic with *Use an existing ntfy topic name* so subscribers keep their subscription, then switch whatever publishes to it over to a publisher key. Existing ntfy users can be taken over from the Reconcile page.
 
 ## How changes reach ntfy

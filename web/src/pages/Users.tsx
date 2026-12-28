@@ -136,6 +136,7 @@ export function UserDetail() {
   const reset = useAction(() => api<{ password: string; subscribe: SubscribeInfo }>("POST", `/users/${id}/reset-password`), {
     onSuccess: (r) => q.data && setShown({ title: "New password", username: q.data.user.ntfy_username, password: r.password, subscribe: r.subscribe }),
   });
+  const grantWrite = useAction((g: Grant) => api("PATCH", `/grants/${g.user_id}/${g.topic_id}`, { can_write: !g.can_write }), { success: "Access updated" });
   const grant = useAction((topic: string) => api("PUT", "/grants", { user_id: id, topic_id: topic }), {
     success: "Access granted",
     onSuccess: () => setTopicID(""),
@@ -288,6 +289,7 @@ export function UserDetail() {
                   <th>Topic</th>
                   <th>ntfy topic name</th>
                   <th>Status</th>
+                  <th>Direct write to ntfy</th>
                   <th />
                 </tr>
               </thead>
@@ -301,6 +303,28 @@ export function UserDetail() {
                     <td>
                       <Badge value={g.status} />
                       {g.status !== "active" && g.last_error && <div className="muted small">{g.last_error}</div>}
+                    </td>
+                    <td>
+                      {g.direct_write !== "off" ? (
+                        <span className="muted small">Yes, by the topic's setting</span>
+                      ) : (
+                        <span className="row">
+                          <Badge value={g.can_write ? "allowed" : "no"} kind={g.can_write ? "warn" : undefined} />
+                          <button
+                            className="btn small"
+                            disabled={g.status === "pending_revoke" || grantWrite.isPending}
+                            onClick={() =>
+                              window.confirm(
+                                g.can_write
+                                  ? `Stop ${user.name} from publishing to ${g.topic_name} on ntfy itself?`
+                                  : `Let ${user.name} publish to ${g.topic_name} on ntfy itself? Those messages skip the manager: no rules, no sender label, no audit log entry.`,
+                              ) && grantWrite.mutate(g)
+                            }
+                          >
+                            {g.can_write ? "Stop direct write" : "Allow direct write"}
+                          </button>
+                        </span>
+                      )}
                     </td>
                     <td className="actions">
                       <button

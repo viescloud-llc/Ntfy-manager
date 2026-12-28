@@ -429,7 +429,7 @@ func (s *Service) applyGrant(ctx context.Context, conn *Conn, g *store.Grant) er
 			err = fmt.Errorf("user %s is not active in ntfy yet", g.NtfyUsername)
 			break
 		}
-		if err = conn.Client.SetAccess(ctx, conn.Admin, g.NtfyUsername, g.NtfyTopic, ntfy.PermRead); err == nil {
+		if err = conn.Client.SetAccess(ctx, conn.Admin, g.NtfyUsername, g.NtfyTopic, grantPerm(g)); err == nil {
 			_, err = s.Pool.Exec(ctx, `UPDATE grants SET status = 'active', sync_attempts = 0, last_error = '', updated_at = now()
 				WHERE user_id = $1 AND topic_id = $2 AND status = 'pending_grant'`, g.UserID, g.TopicID)
 		}
@@ -449,6 +449,106 @@ func (s *Service) applyGrant(ctx context.Context, conn *Conn, g *store.Grant) er
 			WHERE user_id = $1 AND topic_id = $2`, g.UserID, g.TopicID, err.Error())
 	}
 	return err
+}
+
+// grantPerm is the ntfy permission a read grant should have.
+func grantPerm(g *store.Grant) string {
+	if g.Writes() {
+		return ntfy.PermRW
+	}
+	return ntfy.PermRead
+}
+
+// anonPerm is the ntfy permission people without a login should have on a topic; empty for none.
+func anonPerm(publicRead bool, directWrite string) string {
+	switch write := directWrite == "everyone"; {
+	case publicRead && write:
+		return ntfy.PermRW
+	case publicRead:
+		return ntfy.PermRead
+	case write:
+		return ntfy.PermWrite
+	}
+	return ""
+}
+
+// SetGrantWrite lets one user publish to a topic on ntfy itself, or takes that away again.
+func (s *Service) SetGrantWrite(ctx context.Context, actor store.Actor, userID, topicID string, on bool) (*store.Grant, error) {
+	s.ntfyMu.Lock()
+	defer s.ntfyMu.Unlock()
+	g, err := s.getGrant(ctx, userID, topicID)
+	if err != nil {
+		return nil, err
+	}
+	if g.Status == "pending_revoke" {
+		return nil, badInput("this access is being revoked")
+	}
+	if _, err := s.Pool.Exec(ctx, `UPDATE grants SET can_write = $3, status = 'pending_grant', updated_at = now()
+		WHERE user_id = $1 AND topic_id = $2`, userID, topicID, on); err != nil {
+		return nil, err
+	}
+	if g, err = s.getGrant(ctx, userID, topicID); err != nil {
+		return nil, err
+	}
+	detail := map[string]any{"user": g.NtfyUsername, "topic": g.NtfyTopic, "direct_write": on}
+	conn, err := s.Conn(ctx)
+	if err == nil {
+		err = s.applyGrant(ctx, conn, g)
+	}
+	if err != nil {
+		detail["error"] = err.Error()
+		store.Audit(ctx, s.Pool, actor, "grant.direct_write", "topic", g.TopicID, g.TopicName, store.ResultPending, detail)
+		return nil, &PendingError{Err: err}
+	}
+	store.Audit(ctx, s.Pool, actor, "grant.direct_write", "topic", g.TopicID, g.TopicName, store.ResultOK, detail)
+	return s.getGrant(ctx, userID, topicID)
+}
+
+// SetDirectWrite chooses who may publish to a topic on ntfy itself, past the manager: "off",
+// "users" (every user with access to the topic) or "everyone" (also people without a login).
+func (s *Service) SetDirectWrite(ctx context.Context, actor store.Actor, id, mode string) error {
+	if mode != "off" && mode != "users" && mode != "everyone" {
+		return badInput("direct_write must be off, users or everyone")
+	}
+	s.ntfyMu.Lock()
+	defer s.ntfyMu.Unlock()
+	tag, err := s.Pool.Exec(ctx, `UPDATE topics SET direct_write = $2, public_read_synced = false, updated_at = now()
+		WHERE id = $1 AND status <> 'deleting'`, id, mode)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	// Every settled grant has to be sent to ntfy again with its new permission.
+	if _, err := s.Pool.Exec(ctx, "UPDATE grants SET status = 'pending_grant', updated_at = now() WHERE topic_id = $1 AND status = 'active'", id); err != nil {
+		return err
+	}
+	t, err := store.One[store.Topic](ctx, s.Pool, "SELECT "+store.TopicColumns+" FROM topics t WHERE t.id = $1", id)
+	if err != nil {
+		return err
+	}
+	detail := map[string]any{"direct_write": mode, "ntfy_name": t.NtfyName}
+	conn, err := s.Conn(ctx)
+	if err == nil {
+		err = s.applyPublicRead(ctx, conn, t)
+	}
+	if err == nil {
+		var grants []store.Grant
+		grants, err = store.Many[store.Grant](ctx, s.Pool, store.GrantSelect+" WHERE g.topic_id = $1 AND g.status = 'pending_grant'", id)
+		for i := range grants {
+			if e := s.applyGrant(ctx, conn, &grants[i]); e != nil && err == nil {
+				err = e
+			}
+		}
+	}
+	if err != nil {
+		detail["error"] = err.Error()
+		store.Audit(ctx, s.Pool, actor, "topic.direct_write", "topic", t.ID, t.Name, store.ResultPending, detail)
+		return &PendingError{Err: err}
+	}
+	store.Audit(ctx, s.Pool, actor, "topic.direct_write", "topic", t.ID, t.Name, store.ResultOK, detail)
+	return nil
 }
 
 // SetPublicRead opens a topic to subscribers without a login, or closes it again. Closing it
@@ -486,8 +586,8 @@ func (s *Service) SetPublicRead(ctx context.Context, actor store.Actor, id strin
 // applyPublicRead makes ntfy's anonymous access to the topic match what is recorded.
 func (s *Service) applyPublicRead(ctx context.Context, conn *Conn, t *store.Topic) error {
 	var err error
-	if t.PublicRead && t.Status != "deleting" {
-		err = conn.Client.SetAccess(ctx, conn.Admin, ntfy.Everyone, t.NtfyName, ntfy.PermRead)
+	if perm := anonPerm(t.PublicRead, t.DirectWrite); perm != "" && t.Status != "deleting" {
+		err = conn.Client.SetAccess(ctx, conn.Admin, ntfy.Everyone, t.NtfyName, perm)
 	} else {
 		err = conn.Client.ResetAccess(ctx, conn.Admin, ntfy.Everyone, t.NtfyName)
 	}
@@ -528,7 +628,7 @@ func (s *Service) finishDeleteTopic(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	if t.PublicRead || !t.PublicReadSynced {
+	if t.PublicRead || t.DirectWrite == "everyone" || !t.PublicReadSynced {
 		conn, err := s.Conn(ctx)
 		if err != nil {
 			return err
@@ -536,7 +636,7 @@ func (s *Service) finishDeleteTopic(ctx context.Context, id string) error {
 		if err := conn.Client.ResetAccess(ctx, conn.Admin, ntfy.Everyone, t.NtfyName); err != nil {
 			return err
 		}
-		if _, err := s.Pool.Exec(ctx, "UPDATE topics SET public_read = false, public_read_synced = true, public_read_error = '' WHERE id = $1", id); err != nil {
+		if _, err := s.Pool.Exec(ctx, "UPDATE topics SET public_read = false, direct_write = 'off', public_read_synced = true, public_read_error = '' WHERE id = $1", id); err != nil {
 			return err
 		}
 	}

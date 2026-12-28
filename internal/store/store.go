@@ -138,10 +138,13 @@ type Topic struct {
 	PublicReadSynced bool   `db:"public_read_synced" json:"public_read_synced"`
 	PublicReadError  string `db:"public_read_error" json:"public_read_error"`
 	PublicWrite      bool   `db:"public_write" json:"public_write"`
+	// DirectWrite says who may publish on ntfy itself, past the manager: off, users (every user
+	// with access to the topic) or everyone (also people without a login).
+	DirectWrite string `db:"direct_write" json:"direct_write"`
 }
 
 const TopicColumns = `t.id, t.name, t.ntfy_name, t.description, t.owner, t.origin, t.status, t.default_title,
-	t.sender, t.created_at, t.updated_at, t.public_read, t.public_read_synced, t.public_read_error, t.public_write,
+	t.sender, t.created_at, t.updated_at, t.public_read, t.public_read_synced, t.public_read_error, t.public_write, t.direct_write,
 	(SELECT count(*) FROM grants g WHERE g.topic_id = t.id AND g.status <> 'pending_revoke')::int AS subscribers,
 	(SELECT count(*) FROM publish_permissions p WHERE p.topic_id = t.id)::int AS publishers`
 
@@ -158,10 +161,18 @@ type Grant struct {
 	UserStatus   string    `db:"user_status" json:"user_status"`
 	TopicName    string    `db:"topic_name" json:"topic_name"`
 	NtfyTopic    string    `db:"ntfy_topic" json:"ntfy_topic"`
+	// CanWrite lets this user publish to the topic on ntfy itself. DirectWrite is the topic's
+	// own setting, which can give the same to every user of the topic.
+	CanWrite    bool   `db:"can_write" json:"can_write"`
+	DirectWrite string `db:"direct_write" json:"direct_write"`
 }
 
+// Writes reports whether the grant should let the user publish on ntfy itself.
+func (g *Grant) Writes() bool { return g.CanWrite || g.DirectWrite != "off" }
+
 const GrantSelect = `SELECT g.user_id, g.topic_id, g.status, g.sync_attempts, g.last_error, g.created_at,
-	u.name AS user_name, u.ntfy_username, u.status AS user_status, t.name AS topic_name, t.ntfy_name AS ntfy_topic
+	u.name AS user_name, u.ntfy_username, u.status AS user_status, t.name AS topic_name, t.ntfy_name AS ntfy_topic,
+	g.can_write, t.direct_write
 	FROM grants g JOIN users u ON u.id = g.user_id JOIN topics t ON t.id = g.topic_id`
 
 type Publisher struct {

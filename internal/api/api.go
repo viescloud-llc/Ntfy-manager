@@ -102,6 +102,7 @@ func (s *Server) Handler() http.Handler {
 	auth("POST /api/topics/{id}/test", s.testTopic)
 
 	auth("PUT /api/grants", s.putGrant)
+	auth("PATCH /api/grants/{user}/{topic}", s.patchGrant)
 	auth("DELETE /api/grants/{user}/{topic}", s.deleteGrant)
 
 	auth("GET /api/publishers", s.listPublishers)

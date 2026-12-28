@@ -371,6 +371,7 @@ func (s *Server) updateTopic(w http.ResponseWriter, r *http.Request) error {
 		Sender       optional[store.Sender] `json:"sender"`
 		PublicRead   *bool                  `json:"public_read"`
 		PublicWrite  *bool                  `json:"public_write"`
+		DirectWrite  *string                `json:"direct_write"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		return err
@@ -381,6 +382,9 @@ func (s *Server) updateTopic(w http.ResponseWriter, r *http.Request) error {
 	}
 	if in.Status != nil && *in.Status != "active" && *in.Status != "disabled" {
 		return bad("status must be active or disabled")
+	}
+	if in.DirectWrite != nil && *in.DirectWrite != "off" && *in.DirectWrite != "users" && *in.DirectWrite != "everyone" {
+		return bad("direct_write must be off, users or everyone")
 	}
 	if err := publish.ValidateSender(in.Sender.Value); err != nil {
 		return bad(err.Error())
@@ -410,8 +414,16 @@ func (s *Server) updateTopic(w http.ResponseWriter, r *http.Request) error {
 		detail["public_write"] = *in.PublicWrite
 	}
 	store.Audit(ctx, s.Pool, s.actor(r), "topic.update", "topic", t.ID, t.Name, store.ResultOK, detail)
-	// Public read lives in ntfy, so it goes last: if ntfy cannot be reached the other changes
-	// are kept and this one is reported as waiting.
+	// Direct write and public read live in ntfy, so they go last: if ntfy cannot be reached the
+	// other changes are kept and these are reported as waiting.
+	if in.DirectWrite != nil && *in.DirectWrite != t.DirectWrite {
+		if err := s.Mgr.SetDirectWrite(ctx, s.actor(r), id, *in.DirectWrite); err != nil {
+			return err
+		}
+		if t, err = s.loadTopic(ctx, id); err != nil {
+			return err
+		}
+	}
 	if in.PublicRead != nil && (*in.PublicRead != t.PublicRead || !t.PublicReadSynced) {
 		if err := s.Mgr.SetPublicRead(ctx, s.actor(r), id, *in.PublicRead); err != nil {
 			return err
@@ -471,6 +483,23 @@ func (s *Server) testTopic(w http.ResponseWriter, r *http.Request) error {
 }
 
 // ---- read grants ----
+
+func (s *Server) patchGrant(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		CanWrite *bool `json:"can_write"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	if in.CanWrite == nil {
+		return bad("can_write is required")
+	}
+	g, err := s.Mgr.SetGrantWrite(r.Context(), s.actor(r), r.PathValue("user"), r.PathValue("topic"), *in.CanWrite)
+	if err != nil {
+		return err
+	}
+	return ok(w, g)
+}
 
 func (s *Server) putGrant(w http.ResponseWriter, r *http.Request) error {
 	var in struct {

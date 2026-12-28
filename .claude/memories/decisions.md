@@ -67,3 +67,13 @@ Agreed with the owner on 2026-12-27, before implementation started.
 - Public write = keyless publishing **through the manager's publish port** (`topics.public_write`), never an ntfy write grant, so rules, sender labels and the audit log still apply and "only the manager writes" holds. My interpretation; told the owner.
 - Keyless senders: actor type `anonymous`, id/name `anonymous` (one shared rate-limit bucket), publisher-scoped rules do not apply, delete/clear not allowed, a wrong key is still 401.
 - Migration `0003_public_topics.sql`.
+
+## Direct write to ntfy (2026-12-28)
+
+- Owner asked for a per-topic flag letting "all or a specific user" publish straight to ntfy, bypassing the manager, for flexibility.
+- Specific user: `grants.can_write` → that grant is `read-write` in ntfy (set via `PATCH /api/grants/{user}/{topic}`).
+- Topic-wide: `topics.direct_write` = `off` | `users` (every grant on the topic becomes read-write) | `everyone` (also an ntfy everyone write grant; combined with public read into read-only / write-only / read-write). "all" was ambiguous, so both readings are offered.
+- A changed permission re-sends the grant through the usual pending_grant path; the anonymous part reuses `public_read_synced`. Reconciler compares against the wanted permission instead of always read-only.
+- Direct messages are invisible to the manager: no rules, sender label or audit entry. This is a deliberate, owner-requested exception to "only the manager writes".
+- Direct write needs a read grant (it is read-write); there is no write-only-for-a-user option.
+- Migration `0004_direct_write.sql`.

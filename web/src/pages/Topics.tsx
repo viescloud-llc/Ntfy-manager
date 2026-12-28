@@ -127,9 +127,10 @@ export function TopicDetail() {
   });
   const setStatus = useAction((status: string) => api("PATCH", `/topics/${id}`, { status }));
   const test = useAction(() => api("POST", `/topics/${id}/test`, {}), { success: "Test message sent" });
-  const setPublic = useAction((change: { public_read?: boolean; public_write?: boolean }) => api("PATCH", `/topics/${id}`, change), {
-    success: "Public access updated",
+  const setPublic = useAction((change: { public_read?: boolean; public_write?: boolean; direct_write?: string }) => api("PATCH", `/topics/${id}`, change), {
+    success: "Access updated",
   });
+  const grantWrite = useAction((g: Grant) => api("PATCH", `/grants/${g.user_id}/${g.topic_id}`, { can_write: !g.can_write }), { success: "Access updated" });
 
   if (!q.data) return <Loading error={q.error} />;
   const { topic, grants, permissions } = q.data;
@@ -141,6 +142,20 @@ export function TopicDetail() {
     ? `curl -H "Title: Hello" \\\n  -d "Message text" \\\n  ${publishURL}`
     : `curl -H "Authorization: Bearer <api key>" \\\n  -H "Title: Hello" \\\n  -d "Message text" \\\n  ${publishURL}`;
   const locked = topic.status === "deleting" || setPublic.isPending;
+  const changeDirectWrite = (mode: string) => {
+    const questions: Record<string, string> = {
+      off: `Stop direct publishing to ${topic.name}? Only users you allow one by one can still publish on ntfy itself.`,
+      users: `Let every user with access to ${topic.name} publish on ntfy itself? Those messages skip the manager: no rules, no sender label, no audit log entry.`,
+      everyone: `Let anyone publish to ${topic.name} on ntfy itself, with or without a login? Those messages skip the manager: no rules, no sender label, no audit log entry.`,
+    };
+    if (window.confirm(questions[mode])) setPublic.mutate({ direct_write: mode });
+  };
+  const toggleGrantWrite = (g: Grant) => {
+    const question = g.can_write
+      ? `Stop ${g.user_name} from publishing to ${topic.name} on ntfy itself?`
+      : `Let ${g.user_name} publish to ${topic.name} on ntfy itself? Those messages skip the manager: no rules, no sender label, no audit log entry.`;
+    if (window.confirm(question)) grantWrite.mutate(g);
+  };
   const togglePublicRead = () => {
     const question = topic.public_read
       ? `Stop public reading of ${topic.name}? People without a login can no longer connect, but ntfy keeps anonymous subscriptions that are already open until they reconnect or ntfy restarts. Users with a grant are not affected.`
@@ -231,10 +246,10 @@ export function TopicDetail() {
         </Card>
       </div>
 
-      <Card title="Public access">
+      <Card title="Public and direct access">
         {!topic.public_read_synced && (
           <div className="notice warn" style={{ marginBottom: 14 }}>
-            ntfy has not confirmed the public read setting yet; it is retried automatically.
+            ntfy has not confirmed the latest change yet; it is retried automatically.
             {topic.public_read_error && <> Last error: {topic.public_read_error}</>}
           </div>
         )}
@@ -263,6 +278,25 @@ export function TopicDetail() {
               {topic.public_write ? "Disable public write" : "Enable public write"}
             </button>
           </dd>
+          <dt>Direct write to ntfy</dt>
+          <dd className="row">
+            <Badge value={topic.direct_write === "off" ? "off" : topic.direct_write} kind={topic.direct_write === "off" ? undefined : "warn"} />
+            <select
+              value={topic.direct_write}
+              disabled={locked}
+              onChange={(e) => changeDirectWrite(e.target.value)}
+              style={{ maxWidth: 320 }}
+              aria-label="Who may publish on ntfy itself"
+            >
+              <option value="off">Only users allowed one by one</option>
+              <option value="users">Every user with access to this topic</option>
+              <option value="everyone">Anyone, with or without a login</option>
+            </select>
+            <span className="muted small">
+              Publishing on ntfy itself skips the manager: no rules, no sender label and no audit log entry. Allow a single user under Subscribers
+              below.
+            </span>
+          </dd>
         </dl>
       </Card>
 
@@ -277,6 +311,7 @@ export function TopicDetail() {
                   <th>User</th>
                   <th>ntfy username</th>
                   <th>Status</th>
+                  <th>Direct write to ntfy</th>
                   <th />
                 </tr>
               </thead>
@@ -290,6 +325,18 @@ export function TopicDetail() {
                     <td>
                       <Badge value={g.status} />
                       {g.status !== "active" && g.last_error && <div className="muted small">{g.last_error}</div>}
+                    </td>
+                    <td>
+                      {topic.direct_write !== "off" ? (
+                        <span className="muted small">Yes, by the topic's setting</span>
+                      ) : (
+                        <span className="row">
+                          <Badge value={g.can_write ? "allowed" : "no"} kind={g.can_write ? "warn" : undefined} />
+                          <button className="btn small" disabled={g.status === "pending_revoke" || grantWrite.isPending} onClick={() => toggleGrantWrite(g)}>
+                            {g.can_write ? "Stop direct write" : "Allow direct write"}
+                          </button>
+                        </span>
+                      )}
                     </td>
                     <td className="actions">
                       <button

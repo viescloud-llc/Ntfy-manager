@@ -105,6 +105,7 @@ export interface Topic {
   public_read_synced: boolean;
   public_read_error: string;
   public_write: boolean;
+  direct_write: "off" | "users" | "everyone";
 }
 
 export interface Grant {
@@ -116,6 +117,10 @@ export interface Grant {
   ntfy_username: string;
   topic_name: string;
   ntfy_topic: string;
+  /** This user may publish to the topic on ntfy itself. */
+  can_write: boolean;
+  /** The topic's own direct-write setting. */
+  direct_write: "off" | "users" | "everyone";
 }
 
 export interface Publisher {

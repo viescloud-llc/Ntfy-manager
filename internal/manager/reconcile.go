@@ -128,25 +128,26 @@ func (s *Service) reconcile(ctx context.Context, conn *Conn, repair bool) ([]Fin
 		}
 		seen := map[string]bool{}
 		for _, g := range anon.Grants {
-			settled, known := public[g.Topic]
+			want, known := public[g.Topic]
 			seen[g.Topic] = true
 			switch {
-			case g.Permission == ntfy.PermDeny || (known && !settled):
-			case known && g.Permission == ntfy.PermRead:
+			case known && want == "":
+			case known && g.Permission == want:
 			case known:
 				topic := g.Topic
-				fix("public_topic", "topic "+topic, fmt.Sprintf("anonymous access to this public topic was %s instead of read-only", g.Permission), func() error {
-					return conn.Client.SetAccess(ctx, conn.Admin, ntfy.Everyone, topic, ntfy.PermRead)
+				fix("public_topic", "topic "+topic, fmt.Sprintf("anonymous access to this topic was %s instead of %s", g.Permission, want), func() error {
+					return conn.Client.SetAccess(ctx, conn.Admin, ntfy.Everyone, topic, want)
 				})
+			case g.Permission == ntfy.PermDeny:
 			default:
 				add("anonymous_grant", "warning", "topic "+g.Topic, fmt.Sprintf("anonymous visitors have %s access", g.Permission), false)
 			}
 		}
-		for topic, settled := range public {
-			if settled && !seen[topic] {
-				topic := topic
-				fix("public_topic", "topic "+topic, "the topic is set to public read but anonymous access was missing in ntfy", func() error {
-					return conn.Client.SetAccess(ctx, conn.Admin, ntfy.Everyone, topic, ntfy.PermRead)
+		for topic, want := range public {
+			if want != "" && !seen[topic] {
+				topic, want := topic, want
+				fix("public_topic", "topic "+topic, "the topic is open to people without a login but that access was missing in ntfy", func() error {
+					return conn.Client.SetAccess(ctx, conn.Admin, ntfy.Everyone, topic, want)
 				})
 			}
 		}
@@ -183,8 +184,11 @@ func (s *Service) reconcile(ctx context.Context, conn *Conn, repair bool) ([]Fin
 	// Every topic a user has any grant row for, and whether that row is settled.
 	type key struct{ user, topic string }
 	grantStatus := map[key]string{}
-	for _, g := range grants {
+	grantWant := map[key]string{}
+	for i := range grants {
+		g := &grants[i]
 		grantStatus[key{g.NtfyUsername, g.NtfyTopic}] = g.Status
+		grantWant[key{g.NtfyUsername, g.NtfyTopic}] = grantPerm(g)
 	}
 
 	managed := map[string]bool{}
@@ -213,14 +217,14 @@ func (s *Service) reconcile(ctx context.Context, conn *Conn, repair bool) ([]Fin
 			if k.user != u.NtfyUsername || status != "active" {
 				continue
 			}
-			topic := k.topic
+			topic, want := k.topic, grantWant[k]
 			if perm, ok := have[topic]; !ok {
-				fix("missing_grant", u.NtfyUsername, fmt.Sprintf("read access to %q was missing in ntfy", topic), func() error {
-					return conn.Client.SetAccess(ctx, conn.Admin, u.NtfyUsername, topic, ntfy.PermRead)
+				fix("missing_grant", u.NtfyUsername, fmt.Sprintf("access to %q was missing in ntfy", topic), func() error {
+					return conn.Client.SetAccess(ctx, conn.Admin, u.NtfyUsername, topic, want)
 				})
-			} else if perm != ntfy.PermRead {
-				fix("wrong_permission", u.NtfyUsername, fmt.Sprintf("permission on %q was %s instead of read-only", topic, perm), func() error {
-					return conn.Client.SetAccess(ctx, conn.Admin, u.NtfyUsername, topic, ntfy.PermRead)
+			} else if perm != want {
+				fix("wrong_permission", u.NtfyUsername, fmt.Sprintf("permission on %q was %s instead of %s", topic, perm, want), func() error {
+					return conn.Client.SetAccess(ctx, conn.Admin, u.NtfyUsername, topic, want)
 				})
 			}
 		}
@@ -260,23 +264,27 @@ func (s *Service) reconcile(ctx context.Context, conn *Conn, repair bool) ([]Fin
 }
 
 // requeueUser sends a user that vanished from ntfy back through creation. Its old tokens died with it.
-// publicTopics returns the ntfy names of topics the manager wants readable by everyone, and
-// whether ntfy has confirmed each one. Topics being closed again are included as unsettled.
-func (s *Service) publicTopics(ctx context.Context) (map[string]bool, error) {
-	rows, err := s.Pool.Query(ctx, `SELECT ntfy_name, public_read AND public_read_synced AND status <> 'deleting'
-		FROM topics WHERE public_read OR NOT public_read_synced`)
+// publicTopics returns, by ntfy name, the permission people without a login should have on each
+// topic the manager opened to them. The permission is empty while a change is still waiting
+// for ntfy, which the retry worker owns.
+func (s *Service) publicTopics(ctx context.Context) (map[string]string, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT ntfy_name, public_read, direct_write, public_read_synced AND status <> 'deleting'
+		FROM topics WHERE public_read OR direct_write = 'everyone' OR NOT public_read_synced`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[string]bool{}
+	out := map[string]string{}
 	for rows.Next() {
-		var name string
-		var settled bool
-		if err := rows.Scan(&name, &settled); err != nil {
+		var name, direct string
+		var read, settled bool
+		if err := rows.Scan(&name, &read, &direct, &settled); err != nil {
 			return nil, err
 		}
-		out[name] = settled
+		out[name] = ""
+		if settled {
+			out[name] = anonPerm(read, direct)
+		}
 	}
 	return out, rows.Err()
 }
