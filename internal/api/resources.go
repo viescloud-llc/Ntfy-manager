@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"ntfy-manager/internal/manager"
 	"ntfy-manager/internal/ntfy"
 	"ntfy-manager/internal/publish"
@@ -190,7 +192,11 @@ func (s *Server) getUser(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return ok(w, map[string]any{"user": u, "grants": grants, "tokens": tokens, "subscribe": s.subscribeInfo(ctx)})
+	keys, err := store.Many[store.Publisher](ctx, s.Pool, "SELECT "+store.PublisherColumns+" FROM publishers p WHERE p.owner_user_id = $1 ORDER BY lower(p.name)", u.ID)
+	if err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"user": u, "grants": grants, "tokens": tokens, "publishers": keys, "subscribe": s.subscribeInfo(ctx)})
 }
 
 func (s *Server) createUser(w http.ResponseWriter, r *http.Request) error {
@@ -363,6 +369,8 @@ func (s *Server) updateTopic(w http.ResponseWriter, r *http.Request) error {
 		Status       *string                `json:"status"`
 		DefaultTitle *bool                  `json:"default_title"`
 		Sender       optional[store.Sender] `json:"sender"`
+		PublicRead   *bool                  `json:"public_read"`
+		PublicWrite  *bool                  `json:"public_write"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		return err
@@ -381,9 +389,9 @@ func (s *Server) updateTopic(w http.ResponseWriter, r *http.Request) error {
 	id := r.PathValue("id")
 	tag, err := s.Pool.Exec(ctx, `UPDATE topics SET name = COALESCE($2, name), description = COALESCE($3, description),
 		owner = COALESCE($4, owner), status = COALESCE($5, status), default_title = COALESCE($6, default_title),
-		sender = CASE WHEN $7 THEN $8::jsonb ELSE sender END, updated_at = now()
+		sender = CASE WHEN $7 THEN $8::jsonb ELSE sender END, public_write = COALESCE($9, public_write), updated_at = now()
 		WHERE id = $1 AND status <> 'deleting'`,
-		id, in.Name, in.Description, in.Owner, in.Status, in.DefaultTitle, in.Sender.Set, in.Sender.Value)
+		id, in.Name, in.Description, in.Owner, in.Status, in.DefaultTitle, in.Sender.Set, in.Sender.Value, in.PublicWrite)
 	if err != nil {
 		return err
 	}
@@ -398,7 +406,20 @@ func (s *Server) updateTopic(w http.ResponseWriter, r *http.Request) error {
 	if in.Status != nil {
 		detail["status"] = *in.Status
 	}
+	if in.PublicWrite != nil {
+		detail["public_write"] = *in.PublicWrite
+	}
 	store.Audit(ctx, s.Pool, s.actor(r), "topic.update", "topic", t.ID, t.Name, store.ResultOK, detail)
+	// Public read lives in ntfy, so it goes last: if ntfy cannot be reached the other changes
+	// are kept and this one is reported as waiting.
+	if in.PublicRead != nil && (*in.PublicRead != t.PublicRead || !t.PublicReadSynced) {
+		if err := s.Mgr.SetPublicRead(ctx, s.actor(r), id, *in.PublicRead); err != nil {
+			return err
+		}
+		if t, err = s.loadTopic(ctx, id); err != nil {
+			return err
+		}
+	}
 	return ok(w, t)
 }
 
@@ -497,7 +518,44 @@ func (s *Server) getPublisher(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	return ok(w, map[string]any{"publisher": p, "permissions": perms})
+	inherited := []store.Grant{}
+	if p.TopicAccess == "inherit" && p.OwnerUserID != nil {
+		inherited, err = store.Many[store.Grant](ctx, s.Pool, store.GrantSelect+" WHERE g.user_id = $1 AND g.status = 'active' ORDER BY lower(t.name)", *p.OwnerUserID)
+		if err != nil {
+			return err
+		}
+	}
+	return ok(w, map[string]any{"publisher": p, "permissions": perms, "inherited": inherited})
+}
+
+// publisherOwner checks the owner and topic access of a publisher key and fills in the default:
+// a key with an owner follows the owner's topics unless told otherwise.
+func (s *Server) publisherOwner(ctx context.Context, owner *string, access string) (*string, string, error) {
+	if owner == nil {
+		if access == "inherit" {
+			return nil, "", bad("only a key that belongs to a user can follow that user's topics")
+		}
+		return nil, "explicit", nil
+	}
+	var status string
+	err := s.Pool.QueryRow(ctx, "SELECT status FROM users WHERE id::text = $1", *owner).Scan(&status)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, "", bad("the owner is not a known user")
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if status == "pending_delete" {
+		return nil, "", bad("the owner is being deleted")
+	}
+	switch access {
+	case "":
+		access = "inherit"
+	case "inherit", "explicit":
+	default:
+		return nil, "", bad("topic_access must be inherit or explicit")
+	}
+	return owner, access, nil
 }
 
 func (s *Server) createPublisher(w http.ResponseWriter, r *http.Request) error {
@@ -507,6 +565,8 @@ func (s *Server) createPublisher(w http.ResponseWriter, r *http.Request) error {
 		AllTopics   bool          `json:"all_topics"`
 		ExpiresAt   *time.Time    `json:"expires_at"`
 		Sender      *store.Sender `json:"sender"`
+		OwnerUserID string        `json:"owner_user_id"`
+		TopicAccess string        `json:"topic_access"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		return err
@@ -518,12 +578,20 @@ func (s *Server) createPublisher(w http.ResponseWriter, r *http.Request) error {
 	if err := publish.ValidateSender(in.Sender); err != nil {
 		return bad(err.Error())
 	}
-	key, keyID := publish.NewKey()
 	ctx := r.Context()
+	var wantOwner *string
+	if in.OwnerUserID != "" {
+		wantOwner = &in.OwnerUserID
+	}
+	owner, access, err := s.publisherOwner(ctx, wantOwner, in.TopicAccess)
+	if err != nil {
+		return err
+	}
+	key, keyID := publish.NewKey()
 	var id string
-	err := s.Pool.QueryRow(ctx, `INSERT INTO publishers (name, description, key_id, key_hash, all_topics, expires_at, sender)
-		VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-		in.Name, in.Description, keyID, secret.HashKey(key), in.AllTopics, in.ExpiresAt, in.Sender).Scan(&id)
+	err = s.Pool.QueryRow(ctx, `INSERT INTO publishers (name, description, key_id, key_hash, all_topics, expires_at, sender, owner_user_id, topic_access)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::uuid, $9) RETURNING id`,
+		in.Name, in.Description, keyID, secret.HashKey(key), in.AllTopics, in.ExpiresAt, in.Sender, owner, access).Scan(&id)
 	if store.IsUnique(err) {
 		return bad("a publisher with that name already exists")
 	}
@@ -534,7 +602,7 @@ func (s *Server) createPublisher(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	store.Audit(ctx, s.Pool, s.actor(r), "publisher.create", "publisher", p.ID, p.Name, store.ResultOK, map[string]any{"all_topics": p.AllTopics})
+	store.Audit(ctx, s.Pool, s.actor(r), "publisher.create", "publisher", p.ID, p.Name, store.ResultOK, publisherDetail(p))
 	return ok(w, map[string]any{"publisher": p, "key": key})
 }
 
@@ -546,6 +614,8 @@ func (s *Server) updatePublisher(w http.ResponseWriter, r *http.Request) error {
 		AllTopics   *bool                  `json:"all_topics"`
 		ExpiresAt   optional[time.Time]    `json:"expires_at"`
 		Sender      optional[store.Sender] `json:"sender"`
+		OwnerUserID optional[string]       `json:"owner_user_id"`
+		TopicAccess *string                `json:"topic_access"`
 	}
 	if err := readJSON(r, &in); err != nil {
 		return err
@@ -562,11 +632,36 @@ func (s *Server) updatePublisher(w http.ResponseWriter, r *http.Request) error {
 	}
 	ctx := r.Context()
 	id := r.PathValue("id")
+	current, err := s.loadPublisher(ctx, id)
+	if err != nil {
+		return err
+	}
+	owner, access := current.OwnerUserID, current.TopicAccess
+	if in.OwnerUserID.Set || in.TopicAccess != nil {
+		want := ""
+		if in.TopicAccess != nil {
+			want = *in.TopicAccess
+		}
+		if in.OwnerUserID.Set {
+			owner = emptyToNil(in.OwnerUserID)
+		} else if want == "" {
+			want = access
+		}
+		// A key that keeps its owner keeps its setting; a key given to someone else starts
+		// from the default again unless the request says otherwise.
+		if want == "" && owner != nil && current.OwnerUserID != nil && *owner == *current.OwnerUserID {
+			want = access
+		}
+		if owner, access, err = s.publisherOwner(ctx, owner, want); err != nil {
+			return err
+		}
+	}
 	tag, err := s.Pool.Exec(ctx, `UPDATE publishers SET name = COALESCE($2, name), description = COALESCE($3, description),
 		status = COALESCE($4, status), all_topics = COALESCE($5, all_topics),
 		expires_at = CASE WHEN $6 THEN $7::timestamptz ELSE expires_at END,
-		sender = CASE WHEN $8 THEN $9::jsonb ELSE sender END, updated_at = now() WHERE id = $1`,
-		id, in.Name, in.Description, in.Status, in.AllTopics, in.ExpiresAt.Set, in.ExpiresAt.Value, in.Sender.Set, in.Sender.Value)
+		sender = CASE WHEN $8 THEN $9::jsonb ELSE sender END,
+		owner_user_id = $10::uuid, topic_access = $11, updated_at = now() WHERE id = $1`,
+		id, in.Name, in.Description, in.Status, in.AllTopics, in.ExpiresAt.Set, in.ExpiresAt.Value, in.Sender.Set, in.Sender.Value, owner, access)
 	if store.IsUnique(err) {
 		return bad("a publisher with that name already exists")
 	}
@@ -580,9 +675,18 @@ func (s *Server) updatePublisher(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	detail := map[string]any{"status": p.Status, "all_topics": p.AllTopics}
+	detail := publisherDetail(p)
+	detail["status"] = p.Status
 	store.Audit(ctx, s.Pool, s.actor(r), "publisher.update", "publisher", p.ID, p.Name, store.ResultOK, detail)
 	return ok(w, p)
+}
+
+func publisherDetail(p *store.Publisher) map[string]any {
+	detail := map[string]any{"all_topics": p.AllTopics, "topic_access": p.TopicAccess}
+	if p.OwnerName != nil {
+		detail["owner"] = *p.OwnerName
+	}
+	return detail
 }
 
 func (s *Server) deletePublisher(w http.ResponseWriter, r *http.Request) error {

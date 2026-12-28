@@ -45,3 +45,8 @@ Permissions used: `read-only` for subscribers, `write-only` on topic `*` for the
 - `GET /v1/health` and `GET /v1/config` are public. Neither exposes the ntfy version.
 - One `PUT /v1/users` call hung for more than five seconds once and still took effect. Use generous timeouts and make retries safe.
 - The container needs its data directory mounted, or it exits at start.
+
+## Anonymous ("everyone") grants (probed 2026-12-28 on 2.39.0)
+
+- `PUT /v1/users/access` with `username: "*"` and `permission: "read-only"` opens one topic to readers without a login; `DELETE` with the same body closes it. Both work with deny-all as default.
+- Removing that grant does **not** close anonymous streams that are already open, and they keep receiving new messages. New anonymous connections get 403. (For user accounts ntfy does close streams.) Only a reconnect or an ntfy restart ends them.

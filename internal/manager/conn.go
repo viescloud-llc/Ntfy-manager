@@ -277,7 +277,11 @@ func (s *Service) check(ctx context.Context, in ConnInput) (*ConnReport, *checke
 					"ntfy's default access is %q. Set auth-default-access to deny-all in the ntfy config and restart it; until then anyone can bypass the manager.",
 					u.DefaultAccess))
 			}
+			public, _ := s.publicTopics(ctx)
 			for _, g := range u.Grants {
+				if _, ours := public[g.Topic]; ours {
+					continue // opened on purpose, from the topic's page
+				}
 				if g.Permission != ntfy.PermDeny {
 					rep.Warnings = append(rep.Warnings, fmt.Sprintf("anonymous visitors have %s access to topic %q", g.Permission, g.Topic))
 				}

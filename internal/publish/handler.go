@@ -120,6 +120,9 @@ func (h *Handler) authenticate(ctx context.Context, key string) (*store.Publishe
 	if p.ExpiresAt != nil && p.ExpiresAt.Before(time.Now()) {
 		return p, "API key has expired"
 	}
+	if p.OwnerStatus != nil && *p.OwnerStatus == "pending_delete" {
+		return p, "the owner of this API key is being deleted"
+	}
 	return p, ""
 }
 
@@ -184,11 +187,21 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request, m *Message, js
 		fail(w, status, reason, extra)
 	}
 
-	pub, problem := h.authenticate(ctx, apiKey(r))
+	// Without any key the request can still be accepted further down, if the topic takes
+	// messages from everyone. A key that is present but wrong is always refused.
+	key := apiKey(r)
+	pub, problem := h.authenticate(ctx, key)
+	keyless := key == "" && m.Control == ""
 	if pub != nil {
 		actor = store.Actor{Type: "publisher", ID: pub.ID, Name: pub.Name, IP: ip}
 	}
-	if problem != "" {
+	if pub != nil && pub.OwnerUserID != nil {
+		detail["owner_id"] = *pub.OwnerUserID
+		if pub.OwnerName != nil {
+			detail["owner"] = *pub.OwnerName
+		}
+	}
+	if problem != "" && !keyless {
 		reject(http.StatusUnauthorized, store.ResultRejected, problem, nil)
 		return
 	}
@@ -226,6 +239,10 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request, m *Message, js
 	const denied = "this API key may not publish to that topic"
 	topic, err := store.One[store.Topic](ctx, h.Pool, "SELECT "+store.TopicColumns+" FROM topics t WHERE t.ntfy_name = $1", m.Topic)
 	if errors.Is(err, store.ErrNotFound) {
+		if pub == nil {
+			reject(http.StatusUnauthorized, store.ResultRejected, problem, nil)
+			return
+		}
 		reject(http.StatusForbidden, store.ResultRejected, denied, nil)
 		return
 	}
@@ -234,14 +251,43 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request, m *Message, js
 		return
 	}
 	topicID, topicName = topic.ID, topic.Name
-	perm, err := store.One[store.Permission](ctx, h.Pool, store.PermissionSelect+" WHERE pp.publisher_id = $1 AND pp.topic_id = $2", pub.ID, topic.ID)
-	if err != nil && !errors.Is(err, store.ErrNotFound) {
-		h.internal(w, reject, err)
-		return
+	var perm *store.Permission
+	// What the rules and the sender label see as the publisher: nobody, for a keyless message.
+	var pubID any
+	pubName, pubKey := "anonymous", ""
+	var pubSender *store.Sender
+	if pub == nil {
+		if !topic.PublicWrite {
+			reject(http.StatusUnauthorized, store.ResultRejected, problem, nil)
+			return
+		}
+		// All keyless senders share one identity, so a per-publisher rate limit counts them together.
+		actor.ID, actor.Name, pubKey = pubName, pubName, pubName
+		detail["access"] = "public"
+	} else {
+		pubID, pubName, pubKey, pubSender = pub.ID, pub.Name, pub.ID, pub.Sender
+		perm, err = store.One[store.Permission](ctx, h.Pool, store.PermissionSelect+" WHERE pp.publisher_id = $1 AND pp.topic_id = $2", pub.ID, topic.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			h.internal(w, reject, err)
+			return
+		}
 	}
-	if perm == nil && !pub.AllTopics {
-		reject(http.StatusForbidden, store.ResultRejected, denied, nil)
-		return
+	if pub != nil && perm == nil && !pub.AllTopics {
+		// A key that follows its owner may publish wherever the owner can read right now.
+		inherited := false
+		if pub.TopicAccess == "inherit" && pub.OwnerUserID != nil {
+			err = h.Pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM grants WHERE user_id = $1 AND topic_id = $2 AND status = 'active')`,
+				*pub.OwnerUserID, topic.ID).Scan(&inherited)
+			if err != nil {
+				h.internal(w, reject, err)
+				return
+			}
+		}
+		if !inherited {
+			reject(http.StatusForbidden, store.ResultRejected, denied, nil)
+			return
+		}
+		detail["access"] = "inherited"
 	}
 	if topic.Status != "active" {
 		reject(http.StatusForbidden, store.ResultRejected, "this topic is "+topic.Status, nil)
@@ -249,13 +295,13 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request, m *Message, js
 	}
 
 	rules, err := store.Many[store.Rule](ctx, h.Pool, store.RuleSelect+` WHERE r.enabled
-		AND (r.topic_id IS NULL OR r.topic_id = $1) AND (r.publisher_id IS NULL OR r.publisher_id = $2)
-		ORDER BY r.position, r.created_at`, topic.ID, pub.ID)
+		AND (r.topic_id IS NULL OR r.topic_id = $1) AND (r.publisher_id IS NULL OR r.publisher_id = $2::uuid)
+		ORDER BY r.position, r.created_at`, topic.ID, pubID)
 	if err != nil {
 		h.internal(w, reject, err)
 		return
 	}
-	decision := h.Engine.Evaluate(ctx, rules, m, Env{PublisherID: pub.ID, TopicID: topic.ID, IP: ip, Now: time.Now()})
+	decision := h.Engine.Evaluate(ctx, rules, m, Env{PublisherID: pubKey, TopicID: topic.ID, IP: ip, Now: time.Now()})
 	if decision.Rejected {
 		detail["rule"] = decision.RuleName
 		detail["rule_id"] = decision.RuleID
@@ -281,8 +327,8 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request, m *Message, js
 	if topic.DefaultTitle {
 		topicTitle = topic.Name
 	}
-	sender := ResolveSender(general.Sender, topic.Sender, pub.Sender, permSender)
-	changes = append(changes, ApplySender(m, sender, pub.Name, topic.Name, topicTitle)...)
+	sender := ResolveSender(general.Sender, topic.Sender, pubSender, permSender)
+	changes = append(changes, ApplySender(m, sender, pubName, topic.Name, topicTitle)...)
 
 	if m.Control == "" {
 		detail["priority"] = m.Priority
@@ -340,7 +386,9 @@ func (h *Handler) publish(w http.ResponseWriter, r *http.Request, m *Message, js
 	detail["message_id"] = delivered.ID
 	h.Engine.Commit(decision)
 	store.Audit(ctx, h.Pool, actor, action, "topic", topicID, topicName, store.ResultOK, detail)
-	_, _ = h.Pool.Exec(context.WithoutCancel(ctx), "UPDATE publishers SET last_used_at = now(), last_used_ip = $2 WHERE id = $1", pub.ID, ip)
+	if pub != nil {
+		_, _ = h.Pool.Exec(context.WithoutCancel(ctx), "UPDATE publishers SET last_used_at = now(), last_used_ip = $2 WHERE id = $1", pub.ID, ip)
+	}
 	passThrough(w, resp.Status, resp.ContentType, resp.Body)
 }
 

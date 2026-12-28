@@ -14,7 +14,7 @@ ntfy runs with all access denied by default. Subscribers get read-only logins fo
 
 - **Users:** create, list and delete subscribers; issue and reset passwords and access tokens. Credentials are shown once and never stored.
 - **Topics:** create topics with long random names, or import existing ones; grant and revoke read access. Revoking ends an open subscription immediately.
-- **Publishers:** API keys (stored hashed) with per-topic permission, expiry, rotation and an on/off switch.
+- **Publishers:** API keys (stored hashed) with per-topic permission, expiry, rotation and an on/off switch. A key can belong to a user, who may own several; an owned key publishes to the topics its owner can read unless you switch it to a chosen list.
 - **Publish API:** the same request format as ntfy, including JSON, attachments, actions, templates, scheduled delivery, e-mail and call forwarding, and notification updates.
 - **Rules:** rate limits and quotas, maximum priority, size limits, allowed features, time windows, content filters, IP allowlists and duplicate suppression. Each can apply to everything, a topic, a publisher, or one publisher on one topic.
 - **Sender visibility:** show the publisher as a tag, in the title, in the message, through your own template, or not at all. Set it globally, per topic, per publisher, or per publisher and topic.
@@ -109,6 +109,13 @@ The key is also accepted as the password of HTTP Basic auth and in ntfy's `auth`
 
 Answers are ntfy's own on success. A refused request gets a JSON error with the reason and, when a rule refused it, the rule's name. If ntfy cannot be reached the answer is `502`; a message is never reported as delivered unless ntfy accepted it.
 
+**Let a user publish.** On the user's page, create a publisher key. By default it may publish to every topic the user can read, and follows along when you grant or revoke read access. Set the key to *Only topics I choose* to list its topics yourself. Deleting the user deletes their keys. The key is separate from the ntfy login, which stays read-only.
+
+**Make a topic public.** A topic's page has a *Public access* card with two independent switches:
+
+- *Public read* lets anyone who knows the topic name subscribe on ntfy without a login. Switching it off refuses new anonymous connections, but ntfy keeps anonymous subscriptions that are already open until they reconnect or ntfy restarts.
+- *Public write* lets anyone who knows the topic name publish through ntfy-manager's publish address without an API key. Rules and the audit log still apply; nobody can ever publish to ntfy directly.
+
 **Move an existing topic.** Create the topic with *Use an existing ntfy topic name* so subscribers keep their subscription, then switch whatever publishes to it over to a publisher key. Existing ntfy users can be taken over from the Reconcile page.
 
 ## How changes reach ntfy
@@ -162,7 +169,7 @@ Then put the new value in `.env` and start the app. Admins have to sign in again
 | Issued access tokens | Label, hash and last four characters |
 | Topics | Display name, ntfy name, owner, status |
 | Read grants | Which user may subscribe to which topic, with its sync state |
-| Publishers | Name, key hash, status, expiry, last use |
+| Publishers | Name, key hash, status, expiry, last use, optional owner |
 | Publish permissions | Which publisher may post to which topic |
 | Rules | Type, scope and configuration |
 | Audit log | Append-only; a database trigger blocks changes |

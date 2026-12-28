@@ -109,6 +109,7 @@ export function TopicDetail() {
   const q = useQuery({
     queryKey: ["topics", id],
     queryFn: () => get<{ topic: Topic; grants: Grant[]; permissions: Permission[]; subscribe: SubscribeInfo }>(`/topics/${id}`),
+    refetchInterval: (query) => (query.state.data && !query.state.data.topic.public_read_synced ? 5000 : false),
   });
   const users = useQuery({ queryKey: ["users"], queryFn: () => get<User[]>("/users") });
   const publishers = useQuery({ queryKey: ["publishers"], queryFn: () => get<Publisher[]>("/publishers") });
@@ -126,6 +127,9 @@ export function TopicDetail() {
   });
   const setStatus = useAction((status: string) => api("PATCH", `/topics/${id}`, { status }));
   const test = useAction(() => api("POST", `/topics/${id}/test`, {}), { success: "Test message sent" });
+  const setPublic = useAction((change: { public_read?: boolean; public_write?: boolean }) => api("PATCH", `/topics/${id}`, change), {
+    success: "Public access updated",
+  });
 
   if (!q.data) return <Loading error={q.error} />;
   const { topic, grants, permissions } = q.data;
@@ -133,7 +137,22 @@ export function TopicDetail() {
   const allowed = new Set(permissions.map((p) => p.publisher_id));
   const everywhere = (publishers.data ?? []).filter((p) => p.all_topics && !allowed.has(p.id));
   const publishURL = (general.data?.publish_url || "https://<publish-address>") + "/" + topic.ntfy_name;
-  const curl = `curl -H "Authorization: Bearer <api key>" \\\n  -H "Title: Hello" \\\n  -d "Message text" \\\n  ${publishURL}`;
+  const curl = topic.public_write
+    ? `curl -H "Title: Hello" \\\n  -d "Message text" \\\n  ${publishURL}`
+    : `curl -H "Authorization: Bearer <api key>" \\\n  -H "Title: Hello" \\\n  -d "Message text" \\\n  ${publishURL}`;
+  const locked = topic.status === "deleting" || setPublic.isPending;
+  const togglePublicRead = () => {
+    const question = topic.public_read
+      ? `Stop public reading of ${topic.name}? People without a login can no longer connect, but ntfy keeps anonymous subscriptions that are already open until they reconnect or ntfy restarts. Users with a grant are not affected.`
+      : `Let anyone read ${topic.name}? Everyone who knows the topic name can subscribe on ntfy without a login.`;
+    if (window.confirm(question)) setPublic.mutate({ public_read: !topic.public_read });
+  };
+  const togglePublicWrite = () => {
+    const question = topic.public_write
+      ? `Stop public publishing to ${topic.name}? Only publishers with an API key can send again.`
+      : `Let anyone publish to ${topic.name}? Everyone who knows the topic name can send messages through the manager without an API key. Rules still apply.`;
+    if (window.confirm(question)) setPublic.mutate({ public_write: !topic.public_write });
+  };
 
   return (
     <Page
@@ -200,8 +219,8 @@ export function TopicDetail() {
         </Card>
         <Card title="Publishing to this topic" actions={<CopyButton text={curl} label="Copy example" />}>
           <p className="muted small">
-            Publishers post to the manager, never to ntfy. The request format is the same as ntfy's, with the publisher's API key as the Bearer
-            token.
+            Publishers post to the manager, never to ntfy. The request format is the same as ntfy's
+            {topic.public_write ? "; this topic also accepts messages without an API key." : ", with the publisher's API key as the Bearer token."}
           </p>
           <pre>{curl}</pre>
           {!general.data?.publish_url && (
@@ -211,6 +230,41 @@ export function TopicDetail() {
           )}
         </Card>
       </div>
+
+      <Card title="Public access">
+        {!topic.public_read_synced && (
+          <div className="notice warn" style={{ marginBottom: 14 }}>
+            ntfy has not confirmed the public read setting yet; it is retried automatically.
+            {topic.public_read_error && <> Last error: {topic.public_read_error}</>}
+          </div>
+        )}
+        <dl className="kv">
+          <dt>Public read</dt>
+          <dd className="row">
+            <Badge value={topic.public_read ? "on" : "off"} kind={topic.public_read ? "warn" : undefined} />
+            <span className="muted small">
+              {topic.public_read
+                ? "Anyone who knows the topic name can subscribe on ntfy without a login."
+                : "Only users with read access can subscribe."}
+            </span>
+            <button className="btn small" disabled={locked} onClick={togglePublicRead}>
+              {topic.public_read ? "Disable public read" : "Enable public read"}
+            </button>
+          </dd>
+          <dt>Public write</dt>
+          <dd className="row">
+            <Badge value={topic.public_write ? "on" : "off"} kind={topic.public_write ? "warn" : undefined} />
+            <span className="muted small">
+              {topic.public_write
+                ? "Anyone who knows the topic name can publish through the manager without an API key. Rules and the audit log still apply."
+                : "Only publishers with an API key can send."}
+            </span>
+            <button className="btn small" disabled={locked} onClick={togglePublicWrite}>
+              {topic.public_write ? "Disable public write" : "Enable public write"}
+            </button>
+          </dd>
+        </dl>
+      </Card>
 
       <Card title={`Subscribers (${grants.length})`} flush>
         {grants.length === 0 ? (

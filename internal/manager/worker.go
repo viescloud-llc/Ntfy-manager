@@ -38,7 +38,7 @@ func (s *Service) RunPending(ctx context.Context) {
 	var pending int
 	err := s.Pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM users WHERE status <> 'active')
 		+ (SELECT count(*) FROM grants WHERE status <> 'active')
-		+ (SELECT count(*) FROM topics WHERE status = 'deleting')`).Scan(&pending)
+		+ (SELECT count(*) FROM topics WHERE status = 'deleting' OR NOT public_read_synced)`).Scan(&pending)
 	if err != nil || pending == 0 {
 		return
 	}
@@ -93,6 +93,19 @@ func (s *Service) RunPending(ctx context.Context) {
 			continue
 		}
 		store.Audit(ctx, s.Pool, store.System, "user.delete", "user", u.ID, u.NtfyUsername, store.ResultOK, map[string]any{"retry": true})
+	}
+
+	unsynced, err := store.Many[store.Topic](ctx, s.Pool, "SELECT "+store.TopicColumns+" FROM topics t WHERE NOT t.public_read_synced AND t.status <> 'deleting'")
+	if err != nil {
+		log.Printf("worker: %v", err)
+		return
+	}
+	for i := range unsynced {
+		t := &unsynced[i]
+		if err := s.applyPublicRead(ctx, conn, t); err == nil {
+			store.Audit(ctx, s.Pool, store.System, "topic.public_read", "topic", t.ID, t.Name, store.ResultOK,
+				map[string]any{"retry": true, "public_read": t.PublicRead, "ntfy_name": t.NtfyName})
+		}
 	}
 
 	topics, err := store.Many[store.Topic](ctx, s.Pool, "SELECT "+store.TopicColumns+" FROM topics t WHERE t.status = 'deleting'")

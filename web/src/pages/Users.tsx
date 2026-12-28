@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { api, get, type Grant, type SubscribeInfo, type Topic, type User, type UserToken } from "../api";
-import { Badge, Card, CredentialModal, Field, Form, Loading, Modal, Page, localToISO, useAction, useConfirmedDelete, when } from "../ui";
+import { api, get, type Grant, type Publisher, type SubscribeInfo, type Topic, type User, type UserToken } from "../api";
+import { Badge, Card, CredentialModal, Field, Form, Loading, Modal, Page, ago, localToISO, useAction, useConfirmedDelete, when } from "../ui";
+import { CreatePublisher, KeyModal } from "./Publishers";
 
 interface Shown {
   title: string;
@@ -120,13 +121,15 @@ export function UserDetail() {
   const navigate = useNavigate();
   const q = useQuery({
     queryKey: ["users", id],
-    queryFn: () => get<{ user: User; grants: Grant[]; tokens: UserToken[]; subscribe: SubscribeInfo }>(`/users/${id}`),
+    queryFn: () => get<{ user: User; grants: Grant[]; tokens: UserToken[]; publishers: Publisher[]; subscribe: SubscribeInfo }>(`/users/${id}`),
     refetchInterval: (query) => (query.state.data && query.state.data.user.status !== "active" ? 5000 : false),
   });
   const topics = useQuery({ queryKey: ["topics"], queryFn: () => get<Topic[]>("/topics") });
   const [shown, setShown] = useState<Shown | null>(null);
   const [editing, setEditing] = useState(false);
   const [issuing, setIssuing] = useState(false);
+  const [addingKey, setAddingKey] = useState(false);
+  const [newKey, setNewKey] = useState<{ publisher: Publisher; key: string } | null>(null);
   const [topicID, setTopicID] = useState("");
   const confirmDelete = useConfirmedDelete();
 
@@ -139,7 +142,7 @@ export function UserDetail() {
   });
 
   if (!q.data) return <Loading error={q.error} />;
-  const { user, grants, tokens } = q.data;
+  const { user, grants, tokens, publishers } = q.data;
   const granted = new Set(grants.map((g) => g.topic_id));
   const available = (topics.data ?? []).filter((t) => !granted.has(t.id) && t.status !== "deleting");
   const active = user.status === "active";
@@ -162,7 +165,8 @@ export function UserDetail() {
             title="Stop managing this user but leave the ntfy account and its access as they are"
             onClick={() =>
               confirmDelete(
-                `Stop managing ${user.ntfy_username}? The ntfy account and its current access stay as they are; the manager just forgets it.`,
+                `Stop managing ${user.ntfy_username}? The ntfy account and its current access stay as they are; the manager just forgets it.` +
+                  (publishers.length > 0 ? ` Their ${publishers.length} publisher key(s) are deleted.` : ""),
                 `/users/${user.id}?keep_in_ntfy=true`,
                 () => navigate("/users"),
               )
@@ -173,7 +177,9 @@ export function UserDetail() {
           <button
             className="btn danger"
             onClick={() =>
-              confirmDelete(`Delete ${user.name}? The ntfy account is removed and any open subscription ends immediately.`, `/users/${user.id}`, () => navigate("/users"))
+              confirmDelete(
+                `Delete ${user.name}? The ntfy account is removed and any open subscription ends immediately.` +
+                  (publishers.length > 0 ? ` Their ${publishers.length} publisher key(s) are deleted too.` : ""), `/users/${user.id}`, () => navigate("/users"))
             }
           >
             Delete
@@ -327,7 +333,69 @@ export function UserDetail() {
         </div>
       </Card>
 
+      <Card
+        title="Publisher keys"
+        actions={
+          <button className="btn small" disabled={user.status === "pending_delete"} onClick={() => setAddingKey(true)}>
+            New key
+          </button>
+        }
+        flush
+      >
+        {publishers.length === 0 ? (
+          <div className="empty">
+            No keys. A key lets this user send messages through the manager; by default it may publish to the topics the user can read.
+          </div>
+        ) : (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Status</th>
+                  <th>May publish to</th>
+                  <th>Key</th>
+                  <th>Last used</th>
+                </tr>
+              </thead>
+              <tbody>
+                {publishers.map((p) => (
+                  <tr key={p.id}>
+                    <td>
+                      <Link to={`/publishers/${p.id}`}>{p.name}</Link>
+                    </td>
+                    <td>
+                      <Badge value={p.status} />
+                    </td>
+                    <td>
+                      {p.all_topics
+                        ? "Every topic"
+                        : p.topic_access === "inherit"
+                          ? "The topics above, plus any added on the key"
+                          : `Only chosen topics (${p.topic_count})`}
+                    </td>
+                    <td className="mono">nmk_{p.key_id}_…</td>
+                    <td className="muted">{ago(p.last_used_at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Card>
+
       {editing && <EditUser user={user} onClose={() => setEditing(false)} />}
+      {addingKey && (
+        <CreatePublisher
+          owner={user}
+          onClose={() => setAddingKey(false)}
+          onCreated={(r) => {
+            setAddingKey(false);
+            setNewKey(r);
+          }}
+        />
+      )}
+      {newKey && <KeyModal name={newKey.publisher.name} value={newKey.key} onClose={() => setNewKey(null)} />}
       {issuing && (
         <IssueToken
           userID={user.id}

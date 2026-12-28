@@ -121,9 +121,33 @@ func (s *Service) reconcile(ctx context.Context, conn *Conn, repair bool) ([]Fin
 			add("default_access", "critical", "ntfy server", fmt.Sprintf(
 				"default access is %q, so topics can be used without the manager. Set auth-default-access: deny-all in ntfy's config.", anon.DefaultAccess), false)
 		}
+		// Topics the manager itself opened to everyone. Ones still waiting for ntfy belong to the worker.
+		public, err := s.publicTopics(ctx)
+		if err != nil {
+			return out, err
+		}
+		seen := map[string]bool{}
 		for _, g := range anon.Grants {
-			if g.Permission != ntfy.PermDeny {
+			settled, known := public[g.Topic]
+			seen[g.Topic] = true
+			switch {
+			case g.Permission == ntfy.PermDeny || (known && !settled):
+			case known && g.Permission == ntfy.PermRead:
+			case known:
+				topic := g.Topic
+				fix("public_topic", "topic "+topic, fmt.Sprintf("anonymous access to this public topic was %s instead of read-only", g.Permission), func() error {
+					return conn.Client.SetAccess(ctx, conn.Admin, ntfy.Everyone, topic, ntfy.PermRead)
+				})
+			default:
 				add("anonymous_grant", "warning", "topic "+g.Topic, fmt.Sprintf("anonymous visitors have %s access", g.Permission), false)
+			}
+		}
+		for topic, settled := range public {
+			if settled && !seen[topic] {
+				topic := topic
+				fix("public_topic", "topic "+topic, "the topic is set to public read but anonymous access was missing in ntfy", func() error {
+					return conn.Client.SetAccess(ctx, conn.Admin, ntfy.Everyone, topic, ntfy.PermRead)
+				})
 			}
 		}
 	}
@@ -236,6 +260,27 @@ func (s *Service) reconcile(ctx context.Context, conn *Conn, repair bool) ([]Fin
 }
 
 // requeueUser sends a user that vanished from ntfy back through creation. Its old tokens died with it.
+// publicTopics returns the ntfy names of topics the manager wants readable by everyone, and
+// whether ntfy has confirmed each one. Topics being closed again are included as unsettled.
+func (s *Service) publicTopics(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT ntfy_name, public_read AND public_read_synced AND status <> 'deleting'
+		FROM topics WHERE public_read OR NOT public_read_synced`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var name string
+		var settled bool
+		if err := rows.Scan(&name, &settled); err != nil {
+			return nil, err
+		}
+		out[name] = settled
+	}
+	return out, rows.Err()
+}
+
 func (s *Service) requeueUser(ctx context.Context, id string) error {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {

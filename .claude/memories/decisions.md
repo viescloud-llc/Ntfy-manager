@@ -49,3 +49,21 @@ Agreed with the owner on 2026-12-27, before implementation started.
 - Topics already in use there: `test`, `Uptime-Kuma`, `affiliate-marketing-dev`, `v-service-dev`,
   `v-service-prod`, `vgame-server-prod`. They can be imported under their existing names.
 - Development and tests use a local throwaway ntfy and PostgreSQL, never the live server, unless the owner says so.
+
+## Publisher keys owned by users (2026-12-28)
+
+- Owner asked for users to own several publisher keys, inheriting the owner's topics by default "unless admin set explicit".
+- `publishers.owner_user_id` (nullable, ON DELETE CASCADE) and `publishers.topic_access` (`inherit` | `explicit`), migration `0002_publisher_owner.sql`.
+- `inherit` = topics with an *active* read grant for the owner, plus any explicit permissions on the key (additive; they also carry sender overrides).
+  `explicit` = only listed topics. Keys without an owner are always `explicit`. `all_topics` is unchanged and separate.
+- Checked at publish time, so granting/revoking read access changes publish access at once. Keys of a user in `pending_delete` are refused.
+- Deleting or releasing a user deletes their keys (cascade). The ntfy login itself stays read-only; the key is still a separate credential.
+- Publish audit entries of owned keys carry `owner`, `owner_id`, and `access: inherited` in the detail.
+
+## Public topics (2026-12-28)
+
+- Owner asked for a button on a topic to enable public read and/or write.
+- Public read = ntfy "everyone" read-only grant on that topic, synced like other ntfy changes (`topics.public_read`, `public_read_synced`, `public_read_error`; worker retries; reconciler repairs and no longer flags these grants).
+- Public write = keyless publishing **through the manager's publish port** (`topics.public_write`), never an ntfy write grant, so rules, sender labels and the audit log still apply and "only the manager writes" holds. My interpretation; told the owner.
+- Keyless senders: actor type `anonymous`, id/name `anonymous` (one shared rate-limit bucket), publisher-scoped rules do not apply, delete/clear not allowed, a wrong key is still 401.
+- Migration `0003_public_topics.sql`.

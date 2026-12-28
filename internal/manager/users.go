@@ -451,6 +451,54 @@ func (s *Service) applyGrant(ctx context.Context, conn *Conn, g *store.Grant) er
 	return err
 }
 
+// SetPublicRead opens a topic to subscribers without a login, or closes it again. Closing it
+// refuses new anonymous connections; ntfy leaves anonymous streams that are already open
+// running until they reconnect (it only closes streams of user accounts).
+func (s *Service) SetPublicRead(ctx context.Context, actor store.Actor, id string, on bool) error {
+	s.ntfyMu.Lock()
+	defer s.ntfyMu.Unlock()
+	tag, err := s.Pool.Exec(ctx, `UPDATE topics SET public_read = $2, public_read_synced = false, updated_at = now()
+		WHERE id = $1 AND status <> 'deleting'`, id, on)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	t, err := store.One[store.Topic](ctx, s.Pool, "SELECT "+store.TopicColumns+" FROM topics t WHERE t.id = $1", id)
+	if err != nil {
+		return err
+	}
+	detail := map[string]any{"public_read": on, "ntfy_name": t.NtfyName}
+	conn, err := s.Conn(ctx)
+	if err == nil {
+		err = s.applyPublicRead(ctx, conn, t)
+	}
+	if err != nil {
+		detail["error"] = err.Error()
+		store.Audit(ctx, s.Pool, actor, "topic.public_read", "topic", t.ID, t.Name, store.ResultPending, detail)
+		return &PendingError{Err: err}
+	}
+	store.Audit(ctx, s.Pool, actor, "topic.public_read", "topic", t.ID, t.Name, store.ResultOK, detail)
+	return nil
+}
+
+// applyPublicRead makes ntfy's anonymous access to the topic match what is recorded.
+func (s *Service) applyPublicRead(ctx context.Context, conn *Conn, t *store.Topic) error {
+	var err error
+	if t.PublicRead && t.Status != "deleting" {
+		err = conn.Client.SetAccess(ctx, conn.Admin, ntfy.Everyone, t.NtfyName, ntfy.PermRead)
+	} else {
+		err = conn.Client.ResetAccess(ctx, conn.Admin, ntfy.Everyone, t.NtfyName)
+	}
+	if err != nil {
+		_, _ = s.Pool.Exec(context.WithoutCancel(ctx), "UPDATE topics SET public_read_error = $2 WHERE id = $1", t.ID, err.Error())
+		return err
+	}
+	_, err = s.Pool.Exec(ctx, "UPDATE topics SET public_read_synced = true, public_read_error = '' WHERE id = $1 AND public_read = $2", t.ID, t.PublicRead)
+	return err
+}
+
 // DeleteTopic revokes every read grant on the topic and then removes it.
 func (s *Service) DeleteTopic(ctx context.Context, actor store.Actor, id string) error {
 	s.ntfyMu.Lock()
@@ -476,6 +524,22 @@ func (s *Service) DeleteTopic(ctx context.Context, actor store.Actor, id string)
 
 // finishDeleteTopic applies the topic's outstanding revocations and deletes it once none remain.
 func (s *Service) finishDeleteTopic(ctx context.Context, id string) error {
+	t, err := store.One[store.Topic](ctx, s.Pool, "SELECT "+store.TopicColumns+" FROM topics t WHERE t.id = $1", id)
+	if err != nil {
+		return err
+	}
+	if t.PublicRead || !t.PublicReadSynced {
+		conn, err := s.Conn(ctx)
+		if err != nil {
+			return err
+		}
+		if err := conn.Client.ResetAccess(ctx, conn.Admin, ntfy.Everyone, t.NtfyName); err != nil {
+			return err
+		}
+		if _, err := s.Pool.Exec(ctx, "UPDATE topics SET public_read = false, public_read_synced = true, public_read_error = '' WHERE id = $1", id); err != nil {
+			return err
+		}
+	}
 	grants, err := store.Many[store.Grant](ctx, s.Pool, store.GrantSelect+" WHERE g.topic_id = $1", id)
 	if err != nil {
 		return err

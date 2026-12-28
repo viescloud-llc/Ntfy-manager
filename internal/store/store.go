@@ -131,10 +131,17 @@ type Topic struct {
 	UpdatedAt    time.Time `db:"updated_at" json:"updated_at"`
 	Subscribers  int       `db:"subscribers" json:"subscribers"`
 	Publishers   int       `db:"publishers" json:"publishers"`
+	// PublicRead lets anyone subscribe on ntfy without a login; PublicReadSynced is false until
+	// ntfy has confirmed the wanted state. PublicWrite lets anyone publish through the manager
+	// without an API key.
+	PublicRead       bool   `db:"public_read" json:"public_read"`
+	PublicReadSynced bool   `db:"public_read_synced" json:"public_read_synced"`
+	PublicReadError  string `db:"public_read_error" json:"public_read_error"`
+	PublicWrite      bool   `db:"public_write" json:"public_write"`
 }
 
 const TopicColumns = `t.id, t.name, t.ntfy_name, t.description, t.owner, t.origin, t.status, t.default_title,
-	t.sender, t.created_at, t.updated_at,
+	t.sender, t.created_at, t.updated_at, t.public_read, t.public_read_synced, t.public_read_error, t.public_write,
 	(SELECT count(*) FROM grants g WHERE g.topic_id = t.id AND g.status <> 'pending_revoke')::int AS subscribers,
 	(SELECT count(*) FROM publish_permissions p WHERE p.topic_id = t.id)::int AS publishers`
 
@@ -172,11 +179,24 @@ type Publisher struct {
 	CreatedAt   time.Time  `db:"created_at" json:"created_at"`
 	UpdatedAt   time.Time  `db:"updated_at" json:"updated_at"`
 	TopicCount  int        `db:"topic_count" json:"topic_count"`
+	// OwnerUserID is the user this key belongs to, if any. TopicAccess is "inherit" (the topics
+	// the owner can read, plus any listed for the key) or "explicit" (only the listed topics).
+	OwnerUserID *string `db:"owner_user_id" json:"owner_user_id"`
+	TopicAccess string  `db:"topic_access" json:"topic_access"`
+	OwnerName   *string `db:"owner_name" json:"owner_name"`
+	OwnerStatus *string `db:"owner_status" json:"owner_status"`
 }
 
 const PublisherColumns = `p.id, p.name, p.description, p.key_id, p.key_hash, p.status, p.all_topics, p.expires_at,
 	p.sender, p.last_used_at, p.last_used_ip, p.created_at, p.updated_at,
-	(SELECT count(*) FROM publish_permissions pp WHERE pp.publisher_id = p.id)::int AS topic_count`
+	p.owner_user_id, p.topic_access,
+	(SELECT u.ntfy_username FROM users u WHERE u.id = p.owner_user_id) AS owner_name,
+	(SELECT u.status FROM users u WHERE u.id = p.owner_user_id) AS owner_status,
+	(SELECT count(*) FROM (
+		SELECT pp.topic_id FROM publish_permissions pp WHERE pp.publisher_id = p.id
+		UNION
+		SELECT g.topic_id FROM grants g WHERE p.topic_access = 'inherit' AND g.user_id = p.owner_user_id AND g.status = 'active'
+	) allowed)::int AS topic_count`
 
 type Permission struct {
 	PublisherID   string    `db:"publisher_id" json:"publisher_id"`

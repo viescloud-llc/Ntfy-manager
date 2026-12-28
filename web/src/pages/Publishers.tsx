@@ -1,9 +1,63 @@
 import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
-import { api, get, type Permission, type Publisher, type Sender, type Topic } from "../api";
+import { api, get, type Grant, type Permission, type Publisher, type Sender, type Topic, type User } from "../api";
 import { Badge, Card, Check, Field, Form, Loading, Modal, Page, Secret, SenderEditor, ago, describeSender, isoToLocal, localToISO, useAction, useConfirmedDelete, useToast, when } from "../ui";
 import { SenderOverride, useMeta } from "./Topics";
+
+const follows = (p: Publisher) => p.topic_access === "inherit" && !!p.owner_user_id;
+
+/** Owner and topic-access fields shared by the create and edit forms. */
+function OwnerFields({
+  owner,
+  setOwner,
+  access,
+  setAccess,
+  fixed,
+}: {
+  owner: string;
+  setOwner: (v: string) => void;
+  access: string;
+  setAccess: (v: string) => void;
+  fixed?: User;
+}) {
+  const users = useQuery({ queryKey: ["users"], queryFn: () => get<User[]>("/users"), enabled: !fixed });
+  return (
+    <>
+      {!fixed && (
+        <Field label="Owner (optional)" hint="The user this key belongs to. Deleting the user also deletes the key.">
+          <select
+            value={owner}
+            onChange={(e) => {
+              setOwner(e.target.value);
+              setAccess(e.target.value ? "inherit" : "explicit");
+            }}
+          >
+            <option value="">No owner (a service or script)</option>
+            {(users.data ?? [])
+              .filter((u) => u.status !== "pending_delete" || u.id === owner)
+              .map((u) => (
+                <option key={u.id} value={u.id}>
+                  {u.name} ({u.ntfy_username})
+                </option>
+              ))}
+          </select>
+        </Field>
+      )}
+      {owner && (
+        <Field
+          label="Topics this key may publish to"
+          hint="Following the owner changes by itself whenever the owner is given or loses read access to a topic."
+        >
+          <select value={access} onChange={(e) => setAccess(e.target.value)}>
+            <option value="inherit">The topics its owner can read</option>
+            <option value="explicit">Only topics I choose</option>
+          </select>
+        </Field>
+      )}
+    </>
+  );
+}
 
 function expired(p: Publisher) {
   return !!p.expires_at && new Date(p.expires_at).getTime() < Date.now();
@@ -35,6 +89,7 @@ export function Publishers() {
               <thead>
                 <tr>
                   <th>Name</th>
+                  <th>Owner</th>
                   <th>Status</th>
                   <th>Topics</th>
                   <th>Key</th>
@@ -51,12 +106,21 @@ export function Publishers() {
                       {p.description && <div className="muted small">{p.description}</div>}
                     </td>
                     <td>
+                      {p.owner_user_id ? (
+                        <Link to={`/users/${p.owner_user_id}`} onClick={(e) => e.stopPropagation()}>
+                          {p.owner_name}
+                        </Link>
+                      ) : (
+                        <span className="muted">—</span>
+                      )}
+                    </td>
+                    <td>
                       <div className="row">
                         <Badge value={p.status} />
                         {expired(p) && <Badge value="key expired" kind="bad" />}
                       </div>
                     </td>
-                    <td>{p.all_topics ? "All topics" : p.topic_count}</td>
+                    <td>{p.all_topics ? "All topics" : follows(p) ? `${p.topic_count} (follows owner)` : p.topic_count}</td>
                     <td className="mono">nmk_{p.key_id}_…</td>
                     <td className="muted">{ago(p.last_used_at)}</td>
                   </tr>
@@ -89,7 +153,7 @@ export function Publishers() {
   );
 }
 
-function KeyModal({ name, value, onClose }: { name: string; value: string; onClose: () => void }) {
+export function KeyModal({ name, value, onClose }: { name: string; value: string; onClose: () => void }) {
   return (
     <Modal title={`API key for ${name}`} onClose={onClose}>
       <div className="notice warn" style={{ marginBottom: 14 }}>
@@ -107,17 +171,39 @@ function KeyModal({ name, value, onClose }: { name: string; value: string; onClo
   );
 }
 
-function CreatePublisher({ onClose, onCreated }: { onClose: () => void; onCreated: (r: { publisher: Publisher; key: string }) => void }) {
+export function CreatePublisher({
+  onClose,
+  onCreated,
+  owner: fixedOwner,
+}: {
+  onClose: () => void;
+  onCreated: (r: { publisher: Publisher; key: string }) => void;
+  /** Set when the key is created from a user's page: the owner is then not a choice. */
+  owner?: User;
+}) {
+  const [owner, setOwner] = useState(fixedOwner?.id ?? "");
+  const [access, setAccess] = useState(fixedOwner ? "inherit" : "explicit");
   const [name, setName] = useState("");
   const [description, setDescription] = useState("");
   const [allTopics, setAllTopics] = useState(false);
   const [expires, setExpires] = useState("");
   return (
-    <Modal title="New publisher" onClose={onClose}>
+    <Modal title={fixedOwner ? `New publisher key for ${fixedOwner.name}` : "New publisher"} onClose={onClose}>
       <Form
-        submit="Create publisher"
+        submit={fixedOwner ? "Create key" : "Create publisher"}
         onCancel={onClose}
-        onSubmit={async () => onCreated(await api("POST", "/publishers", { name, description, all_topics: allTopics, expires_at: localToISO(expires) }))}
+        onSubmit={async () =>
+          onCreated(
+            await api("POST", "/publishers", {
+              name,
+              description,
+              all_topics: allTopics,
+              expires_at: localToISO(expires),
+              owner_user_id: owner,
+              topic_access: owner ? access : "explicit",
+            }),
+          )
+        }
       >
         <Field label="Name" hint="Appears in the audit log and, if you choose, in the notification itself.">
           <input type="text" value={name} onChange={(e) => setName(e.target.value)} autoFocus required maxLength={100} />
@@ -125,6 +211,7 @@ function CreatePublisher({ onClose, onCreated }: { onClose: () => void; onCreate
         <Field label="Description (optional)">
           <input type="text" value={description} onChange={(e) => setDescription(e.target.value)} />
         </Field>
+        <OwnerFields owner={owner} setOwner={setOwner} access={access} setAccess={setAccess} fixed={fixedOwner} />
         <Field label="Key expires (optional)" hint="Leave empty for a key that works until it is rotated or disabled.">
           <input type="datetime-local" value={expires} onChange={(e) => setExpires(e.target.value)} />
         </Field>
@@ -143,7 +230,7 @@ export function PublisherDetail() {
   const { id } = useParams();
   const navigate = useNavigate();
   const toast = useToast();
-  const q = useQuery({ queryKey: ["publishers", id], queryFn: () => get<{ publisher: Publisher; permissions: Permission[] }>(`/publishers/${id}`) });
+  const q = useQuery({ queryKey: ["publishers", id], queryFn: () => get<{ publisher: Publisher; permissions: Permission[]; inherited: Grant[] }>(`/publishers/${id}`) });
   const topics = useQuery({ queryKey: ["topics"], queryFn: () => get<Topic[]>("/topics") });
   const [editing, setEditing] = useState(false);
   const [key, setKey] = useState("");
@@ -161,6 +248,8 @@ export function PublisherDetail() {
   if (!q.data) return <Loading error={q.error} />;
   const { publisher: p, permissions } = q.data;
   const allowed = new Set(permissions.map((x) => x.topic_id));
+  // Topics the key reaches only through its owner; ones also listed explicitly show in the main table.
+  const inherited = q.data.inherited.filter((g) => !allowed.has(g.topic_id));
 
   return (
     <Page
@@ -205,8 +294,16 @@ export function PublisherDetail() {
           <dd className="mono">nmk_{p.key_id}_… (only a hash is stored)</dd>
           <dt>Key expires</dt>
           <dd>{p.expires_at ? when(p.expires_at) : "Never"}</dd>
+          <dt>Owner</dt>
+          <dd>{p.owner_user_id ? <Link to={`/users/${p.owner_user_id}`}>{p.owner_name}</Link> : "None (a service or script)"}</dd>
           <dt>Scope</dt>
-          <dd>{p.all_topics ? "Every topic, including future ones" : "Only the topics listed below"}</dd>
+          <dd>
+            {p.all_topics
+              ? "Every topic, including future ones"
+              : follows(p)
+                ? "The topics its owner can read, plus any added below"
+                : "Only the topics listed below"}
+          </dd>
           <dt>Sender shown as</dt>
           <dd>{describeSender(p.sender, "The topic's setting")}</dd>
           <dt>Last used</dt>
@@ -218,7 +315,35 @@ export function PublisherDetail() {
 
       <Card title="Topics this publisher may post to" flush>
         {p.all_topics && <div className="card-body muted">This publisher may post to every topic. Topics listed here only matter for a per-topic sender override.</div>}
-        {permissions.length === 0 && !p.all_topics && <div className="empty">No topics yet. Every publish attempt will be refused.</div>}
+        {permissions.length === 0 && inherited.length === 0 && !p.all_topics && (
+          <div className="empty">
+            {follows(p) ? "The owner cannot read any topic yet, so every publish attempt will be refused." : "No topics yet. Every publish attempt will be refused."}
+          </div>
+        )}
+        {inherited.length > 0 && (
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Topic (from the owner's read access)</th>
+                  <th>ntfy topic name</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {inherited.map((g) => (
+                  <tr key={g.topic_id}>
+                    <td>
+                      <Link to={`/topics/${g.topic_id}`}>{g.topic_name}</Link>
+                    </td>
+                    <td className="mono">{g.ntfy_topic}</td>
+                    <td className="actions muted small">Follows {p.owner_name}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
         {permissions.length > 0 && (
           <div className="table-wrap">
             <table>
@@ -295,13 +420,23 @@ function EditPublisher({ publisher: p, onClose }: { publisher: Publisher; onClos
   const [allTopics, setAllTopics] = useState(p.all_topics);
   const [expires, setExpires] = useState(isoToLocal(p.expires_at));
   const [sender, setSender] = useState<Sender | null>(p.sender);
+  const [owner, setOwner] = useState(p.owner_user_id ?? "");
+  const [access, setAccess] = useState<string>(p.topic_access);
   return (
     <Modal title="Edit publisher" onClose={onClose} wide>
       <Form
         submit="Save"
         onCancel={onClose}
         onSubmit={async () => {
-          await api("PATCH", `/publishers/${p.id}`, { name, description, all_topics: allTopics, expires_at: localToISO(expires), sender });
+          await api("PATCH", `/publishers/${p.id}`, {
+            name,
+            description,
+            all_topics: allTopics,
+            expires_at: localToISO(expires),
+            sender,
+            owner_user_id: owner || null,
+            topic_access: owner ? access : "explicit",
+          });
           onClose();
         }}
       >
@@ -311,6 +446,7 @@ function EditPublisher({ publisher: p, onClose }: { publisher: Publisher; onClos
         <Field label="Description">
           <input type="text" value={description} onChange={(e) => setDescription(e.target.value)} />
         </Field>
+        <OwnerFields owner={owner} setOwner={setOwner} access={access} setAccess={setAccess} />
         <Field label="Key expires" hint="Leave empty for no expiry.">
           <input type="datetime-local" value={expires} onChange={(e) => setExpires(e.target.value)} />
         </Field>

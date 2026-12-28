@@ -101,6 +101,10 @@ export interface Topic {
   created_at: string;
   subscribers: number;
   publishers: number;
+  public_read: boolean;
+  public_read_synced: boolean;
+  public_read_error: string;
+  public_write: boolean;
 }
 
 export interface Grant {
@@ -127,6 +131,9 @@ export interface Publisher {
   last_used_ip: string;
   created_at: string;
   topic_count: number;
+  owner_user_id: string | null;
+  owner_name: string | null;
+  topic_access: "inherit" | "explicit";
 }
 
 export interface Permission {
