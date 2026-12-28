@@ -22,9 +22,21 @@ const migrationLock = 7281904455
 
 // Open connects to PostgreSQL, waiting briefly for it to come up.
 func Open(ctx context.Context, url string) (*pgxpool.Pool, error) {
-	pool, err := pgxpool.New(ctx, url)
+	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		return nil, fmt.Errorf("parse DATABASE_URL: %w", err)
+	}
+	// Keep a few connections open and allow enough for a burst, so a request rarely has to
+	// wait for a new connection to be set up.
+	if cfg.MinConns < 4 {
+		cfg.MinConns = 4
+	}
+	if cfg.MaxConns < 16 {
+		cfg.MaxConns = 16
+	}
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		return nil, fmt.Errorf("connect to PostgreSQL: %w", err)
 	}
 	var pingErr error
 	for i := 0; i < 30; i++ {

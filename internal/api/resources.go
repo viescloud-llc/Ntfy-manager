@@ -272,6 +272,21 @@ func (s *Server) issueToken(w http.ResponseWriter, r *http.Request) error {
 	return ok(w, map[string]any{"token": token, "record": row, "subscribe": s.subscribeInfo(r.Context())})
 }
 
+func (s *Server) updateToken(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		Label     string     `json:"label"`
+		ExpiresAt *time.Time `json:"expires_at"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	row, err := s.Mgr.UpdateToken(r.Context(), s.actor(r), r.PathValue("id"), r.PathValue("token"), in.Label, in.ExpiresAt)
+	if err != nil {
+		return err
+	}
+	return ok(w, row)
+}
+
 func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request) error {
 	if err := s.Mgr.RevokeToken(r.Context(), s.actor(r), r.PathValue("id"), r.PathValue("token")); err != nil {
 		return err

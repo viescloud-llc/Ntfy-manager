@@ -92,3 +92,10 @@ Agreed with the owner on 2026-12-27, before implementation started.
 ## Browser checks
 
 - Playwright scripts live in the session scratchpad and are lost between sessions; a throwaway stack needs ntfy too because the setup wizard requires a connection. Inputs are `width: 100%`, so side-by-side inputs in a `.row` need explicit flex styles.
+
+## Editing tokens and keys; audit write hardening (2026-12-28)
+
+- Owner asked to edit "the obvious values" of access tokens and publisher keys. Tokens: label and expiry via `PATCH /api/users/{id}/tokens/{token}` (ntfy `PATCH /v1/account/token` as the user; the token value is unchanged). Publisher keys already had an edit form on their own page; the user page now has Edit and Disable/Enable per key.
+- While testing: about one e2e run in two lost an audit entry ("audit: could not record ... context deadline exceeded") after exactly 5 s. PostgreSQL logged no slow or blocked statement, so the wait was on the client side (getting a connection). Cause not proven; a 5 s stall in Docker's name lookup for a new pool connection is my best guess.
+- Hardening: audit insert now waits 20 s and tries twice; pool keeps at least 4 connections open and allows 16. `test/run-e2e.sh` now fails a run if the manager logs a lost audit entry, and prints PostgreSQL's slow/blocked statements on failure.
+- The e2e audit checks ask per action now, because a run writes more than 200 entries.

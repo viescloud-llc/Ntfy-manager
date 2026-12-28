@@ -92,6 +92,7 @@ func (s *Server) Handler() http.Handler {
 	auth("DELETE /api/users/{id}", s.deleteUser)
 	auth("POST /api/users/{id}/reset-password", s.resetPassword)
 	auth("POST /api/users/{id}/tokens", s.issueToken)
+	auth("PATCH /api/users/{id}/tokens/{token}", s.updateToken)
 	auth("DELETE /api/users/{id}/tokens/{token}", s.revokeToken)
 
 	auth("GET /api/topics", s.listTopics)

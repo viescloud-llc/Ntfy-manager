@@ -265,6 +265,17 @@ func (c *Client) CreateToken(ctx context.Context, auth Auth, label string, expir
 	return &out, nil
 }
 
+// UpdateToken changes the label and expiry of one of the account's tokens. A zero expiry
+// means the token never expires.
+func (c *Client) UpdateToken(ctx context.Context, auth Auth, token, label string, expires time.Time) error {
+	var unix int64
+	if !expires.IsZero() {
+		unix = expires.Unix()
+	}
+	return c.call(ctx, auth, http.MethodPatch, "/v1/account/token",
+		map[string]any{"token": token, "label": label, "expires": unix}, nil, nil)
+}
+
 // DeleteToken removes one of the account's tokens.
 func (c *Client) DeleteToken(ctx context.Context, auth Auth, token string) error {
 	return c.call(ctx, auth, http.MethodDelete, "/v1/account/token", nil, map[string]string{"X-Token": token}, nil)

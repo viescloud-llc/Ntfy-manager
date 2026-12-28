@@ -2,8 +2,8 @@ import { useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useQuery } from "@tanstack/react-query";
 import { api, get, type Grant, type Publisher, type SubscribeInfo, type Topic, type User, type UserToken } from "../api";
-import { Badge, Card, CredentialModal, Field, Form, Loading, Modal, Page, ago, localToISO, useAction, useConfirmedDelete, when } from "../ui";
-import { CreatePublisher, KeyModal } from "./Publishers";
+import { Badge, Card, CredentialModal, Field, Form, Loading, Modal, Page, ago, isoToLocal, localToISO, useAction, useConfirmedDelete, when } from "../ui";
+import { CreatePublisher, EditPublisher, KeyModal } from "./Publishers";
 
 interface Shown {
   title: string;
@@ -129,6 +129,9 @@ export function UserDetail() {
   const [editing, setEditing] = useState(false);
   const [issuing, setIssuing] = useState(false);
   const [addingKey, setAddingKey] = useState(false);
+  const [editingToken, setEditingToken] = useState<UserToken | null>(null);
+  const [editingKey, setEditingKey] = useState<Publisher | null>(null);
+  const setKeyStatus = useAction((p: Publisher) => api("PATCH", `/publishers/${p.id}`, { status: p.status === "active" ? "disabled" : "active" }));
   const [newKey, setNewKey] = useState<{ publisher: Publisher; key: string } | null>(null);
   const [topicID, setTopicID] = useState("");
   const confirmDelete = useConfirmedDelete();
@@ -262,7 +265,10 @@ export function UserDetail() {
                     <td>{t.label}</td>
                     <td className="mono">{t.hint}</td>
                     <td>{t.expires_at ? when(t.expires_at) : "Never"}</td>
-                    <td className="actions">
+                    <td className="actions row" style={{ justifyContent: "flex-end" }}>
+                      <button className="btn small" disabled={!active || !user.can_issue_tokens} onClick={() => setEditingToken(t)}>
+                        Edit
+                      </button>
                       <button
                         className="btn small danger"
                         onClick={() => confirmDelete(`Revoke the token "${t.label}"? Devices using it lose access.`, `/users/${user.id}/tokens/${t.id}`)}
@@ -380,6 +386,7 @@ export function UserDetail() {
                   <th>May publish to</th>
                   <th>Key</th>
                   <th>Last used</th>
+                  <th />
                 </tr>
               </thead>
               <tbody>
@@ -400,6 +407,14 @@ export function UserDetail() {
                     </td>
                     <td className="mono">nmk_{p.key_id}_…</td>
                     <td className="muted">{ago(p.last_used_at)}</td>
+                    <td className="actions row" style={{ justifyContent: "flex-end" }}>
+                      <button className="btn small" onClick={() => setEditingKey(p)}>
+                        Edit
+                      </button>
+                      <button className="btn small" disabled={setKeyStatus.isPending} onClick={() => setKeyStatus.mutate(p)}>
+                        {p.status === "active" ? "Disable" : "Enable"}
+                      </button>
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -409,6 +424,8 @@ export function UserDetail() {
       </Card>
 
       {editing && <EditUser user={user} onClose={() => setEditing(false)} />}
+      {editingToken && <EditToken userID={user.id} token={editingToken} onClose={() => setEditingToken(null)} />}
+      {editingKey && <EditPublisher publisher={editingKey} onClose={() => setEditingKey(null)} />}
       {addingKey && (
         <CreatePublisher
           owner={user}
@@ -472,6 +489,31 @@ function IssueToken({ userID, onClose, onIssued }: { userID: string; onClose: ()
         <Field label="Expires (optional)" hint="Leave empty for a token that never expires.">
           <input type="datetime-local" value={expires} onChange={(e) => setExpires(e.target.value)} />
         </Field>
+      </Form>
+    </Modal>
+  );
+}
+
+function EditToken({ userID, token, onClose }: { userID: string; token: UserToken; onClose: () => void }) {
+  const [label, setLabel] = useState(token.label);
+  const [expires, setExpires] = useState(isoToLocal(token.expires_at));
+  return (
+    <Modal title="Edit access token" onClose={onClose}>
+      <Form
+        submit="Save"
+        onCancel={onClose}
+        onSubmit={async () => {
+          await api("PATCH", `/users/${userID}/tokens/${token.id}`, { label, expires_at: localToISO(expires) });
+          onClose();
+        }}
+      >
+        <Field label="Label">
+          <input type="text" value={label} onChange={(e) => setLabel(e.target.value)} autoFocus required />
+        </Field>
+        <Field label="Expires" hint="Leave empty for a token that never expires.">
+          <input type="datetime-local" value={expires} onChange={(e) => setExpires(e.target.value)} />
+        </Field>
+        <p className="muted small">The token itself does not change, so devices using it keep working.</p>
       </Form>
     </Modal>
   );

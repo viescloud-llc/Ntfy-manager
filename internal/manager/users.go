@@ -262,6 +262,71 @@ func hint(token string) string {
 	return "…" + token[len(token)-4:]
 }
 
+// UpdateToken changes the label and expiry of an issued token, in ntfy and in the record. The
+// token itself stays the same, so devices using it are not affected.
+func (s *Service) UpdateToken(ctx context.Context, actor store.Actor, userID, tokenID, label string, expires *time.Time) (*store.UserToken, error) {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return nil, badInput("a label is required")
+	}
+	if label == mgmtLabel {
+		return nil, badInput("that label is reserved")
+	}
+	exp := noExpiry
+	if expires != nil {
+		if !expires.After(time.Now()) {
+			return nil, badInput("the expiry must be in the future")
+		}
+		exp = *expires
+	}
+	conn, err := s.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	s.ntfyMu.Lock()
+	defer s.ntfyMu.Unlock()
+	u, err := s.getUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	row, err := store.One[store.UserToken](ctx, s.Pool, "SELECT * FROM user_tokens WHERE id = $1 AND user_id = $2", tokenID, userID)
+	if err != nil {
+		return nil, err
+	}
+	auth, err := s.mgmtAuth(u)
+	if err != nil {
+		return nil, err
+	}
+	acct, err := conn.Client.Account(ctx, auth)
+	if errors.Is(err, ntfy.ErrUnauthorized) {
+		s.dropMgmtToken(ctx, u.ID)
+		return nil, badInput("ntfy no longer accepts the manager's token for this user; reset the user's password once to renew it")
+	}
+	if err != nil {
+		return nil, err
+	}
+	found := false
+	for _, t := range acct.Tokens {
+		if secret.Equal(secret.HashKey(t.Token), row.TokenHash) {
+			if err := conn.Client.UpdateToken(ctx, auth, t.Token, label, exp); err != nil {
+				store.Audit(ctx, s.Pool, actor, "user.token.update", "user", u.ID, u.NtfyUsername, store.ResultError, map[string]any{"error": err.Error()})
+				return nil, err
+			}
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, badInput("ntfy no longer has this token; revoke it here and issue a new one")
+	}
+	row, err = store.One[store.UserToken](ctx, s.Pool, "UPDATE user_tokens SET label = $2, expires_at = $3 WHERE id = $1 RETURNING *", row.ID, label, expires)
+	if err != nil {
+		return nil, err
+	}
+	store.Audit(ctx, s.Pool, actor, "user.token.update", "user", u.ID, u.NtfyUsername, store.ResultOK, map[string]any{"label": label, "hint": row.Hint})
+	return row, nil
+}
+
 // RevokeToken deletes one issued token from ntfy and from the record.
 func (s *Service) RevokeToken(ctx context.Context, actor store.Actor, userID, tokenID string) error {
 	conn, err := s.Conn(ctx)

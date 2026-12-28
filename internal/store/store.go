@@ -318,12 +318,21 @@ func Audit(ctx context.Context, q Querier, a Actor, action, targetType, targetID
 	if err != nil {
 		d = []byte(`{}`)
 	}
-	// The entry must be written even if the request that caused it has been cancelled.
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer cancel()
-	_, err = q.Exec(ctx, `INSERT INTO audit_log (actor_type, actor_id, actor_name, action, target_type, target_id, target_name, result, ip, detail)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-		a.Type, a.ID, a.Name, action, targetType, targetID, targetName, result, a.IP, d)
+	// The entry must be written even if the request that caused it has been cancelled, and a
+	// slow moment in the database or the network must not lose it: wait generously, try twice.
+	for attempt := 0; attempt < 2; attempt++ {
+		err = func() error {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+			defer cancel()
+			_, err := q.Exec(ctx, `INSERT INTO audit_log (actor_type, actor_id, actor_name, action, target_type, target_id, target_name, result, ip, detail)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+				a.Type, a.ID, a.Name, action, targetType, targetID, targetName, result, a.IP, d)
+			return err
+		}()
+		if err == nil {
+			return
+		}
+	}
 	if err != nil {
 		log.Printf("audit: could not record %s %s/%s (%s): %v", action, targetType, targetName, result, err)
 	}

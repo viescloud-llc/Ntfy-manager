@@ -413,7 +413,7 @@ export function PublisherDetail() {
   );
 }
 
-function EditPublisher({ publisher: p, onClose }: { publisher: Publisher; onClose: () => void }) {
+export function EditPublisher({ publisher: p, onClose }: { publisher: Publisher; onClose: () => void }) {
   const meta = useMeta();
   const [name, setName] = useState(p.name);
   const [description, setDescription] = useState(p.description);

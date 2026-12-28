@@ -606,6 +606,25 @@ def main():
     acts = {e["action"] for e in audit(limit=200)}
     check("audit log has template changes", {"template.create", "template.update", "template.delete"} <= acts, sorted(acts))
 
+    # --- editing tokens ---
+    tok_user = want("create user for token edits", api("POST", "/api/users", {"name": "Token Tina"}), 200)
+    tid = tok_user["user"]["id"]
+    issued = want("issue token to edit", api("POST", f"/api/users/{tid}/tokens", {"label": "phone"}), 200)
+    tok_auth = bearer(issued["token"])
+    want("empty label refused", api("PATCH", f"/api/users/{tid}/tokens/{issued['record']['id']}", {"label": " "}), 400)
+    want("past expiry refused", api("PATCH", f"/api/users/{tid}/tokens/{issued['record']['id']}", {"label": "x", "expires_at": "2020-01-01T00:00:00Z"}), 400)
+    edited = want("edit token label and expiry", api("PATCH", f"/api/users/{tid}/tokens/{issued['record']['id']}",
+                  {"label": "tablet", "expires_at": "2031-05-06T07:08:09Z"}), 200)
+    check("record updated", edited["label"] == "tablet" and edited["expires_at"].startswith("2031-05-06"), edited)
+    acct = want("edited token still works", call(plain, "GET", f"{NTFY}/v1/account", headers=tok_auth), 200)
+    mine = next(t for t in acct["tokens"] if t["token"] == issued["token"])
+    check("ntfy has the new label and expiry", mine["label"] == "tablet" and mine["expires"] == 1935817689, mine)
+    edited = want("clear the expiry", api("PATCH", f"/api/users/{tid}/tokens/{issued['record']['id']}", {"label": "tablet", "expires_at": None}), 200)
+    acct = want("token works after clearing", call(plain, "GET", f"{NTFY}/v1/account", headers=tok_auth), 200)
+    mine = next(t for t in acct["tokens"] if t["token"] == issued["token"])
+    check("expiry cleared in both places", edited["expires_at"] is None and not mine.get("expires"), mine)
+    check("audit log has user.token.update", any(e["action"] == "user.token.update" for e in audit(limit=50)))
+
     # --- deletion ---
     want("grant again", api("PUT", "/api/grants", {"user_id": alice["id"], "topic_id": topic["id"]}), 200)
     stream = Stream(topic["ntfy_name"], auth)
@@ -621,11 +640,10 @@ def main():
     # --- admins and sessions ---
     want("wrong current password refused", api("POST", "/api/account/password", {"current_password": "nope", "new_password": "another long password"}), 400)
     want("create second admin", api("POST", "/api/admins", {"username": "second", "password": "second admin password"}), 200)
-    log = audit(limit=200)
-    actions = {e["action"] for e in log}
+    # Asked for one action at a time: the run writes more entries than one page of the log holds.
     for expected in ("setup.first_admin", "user.create", "grant.create", "grant.revoke", "topic.delete", "publisher.rotate_key",
                      "rule.create", "reconcile.repair", "user.adopt", "user.token.issue", "settings.ntfy"):
-        check(f"audit log has {expected}", expected in actions, sorted(actions))
+        check(f"audit log has {expected}", len(audit(action=expected, limit=1)) == 1)
     want("logout", api("POST", "/api/logout"), 200)
     want("API is closed after logout", api("GET", "/api/users"), 401)
     want("wrong login refused", api("POST", "/api/login", {"username": "root", "password": "wrong password!"}), 401)
