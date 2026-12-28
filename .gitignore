@@ -1,0 +1,8 @@
+.env
+/bin/
+/web/node_modules/
+/web/dist/*
+!/web/dist/.gitkeep
+*.log
+backups/
+.claude/settings.local.json

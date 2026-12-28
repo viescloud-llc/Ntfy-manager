@@ -1,0 +1,83 @@
+# Example deployment: ntfy-manager, its own PostgreSQL, and a nightly database backup.
+# Your existing ntfy server is not part of this file; you point the manager at it in the UI.
+#
+#   cp .env.example .env    # then set APP_SECRET and DB_PASSWORD
+#   docker compose up -d --build
+
+services:
+  ntfy-manager:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-1.0.0}
+    image: ntfy-manager:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      APP_SECRET: ${APP_SECRET:?set APP_SECRET in .env}
+      DB_HOST: ${DB_HOST:-postgres}
+      DB_PORT: ${DB_PORT:-5432}
+      DB_USER: ${DB_USER:-ntfymgr}
+      DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      DB_NAME: ${DB_NAME:-ntfymgr}
+      DB_SSLMODE: ${DB_SSLMODE:-disable}
+      TRUST_PROXY: ${TRUST_PROXY:-true}
+      MAX_BODY_MB: ${MAX_BODY_MB:-20}
+    ports:
+      # Admin UI and API. Bound to localhost here; reach it over your private network or VPN,
+      # or put it behind a reverse proxy that only your admins can reach.
+      - "127.0.0.1:8080:8080"
+      # Publish endpoint. Put this one behind your HTTPS reverse proxy.
+      - "8081:8081"
+
+  # The bundled database takes its user, password and name from the same DB_* values.
+  # To use a PostgreSQL server you already run, set DB_HOST (and DB_PORT) in .env and
+  # remove this service, the backup service's dependency on it, and the pgdata volume.
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${DB_USER:-ntfymgr}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      POSTGRES_DB: ${DB_NAME:-ntfymgr}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Writes a compressed dump every 24 hours and keeps 14 days of them in ./backups.
+  backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PGHOST: ${DB_HOST:-postgres}
+      PGPORT: ${DB_PORT:-5432}
+      PGUSER: ${DB_USER:-ntfymgr}
+      PGPASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+      PGDATABASE: ${DB_NAME:-ntfymgr}
+    volumes:
+      - ./backups:/backups
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        while true; do
+          file=/backups/ntfymgr-$$(date +%Y%m%d-%H%M%S).sql.gz
+          if pg_dump | gzip > "$$file.tmp" && mv "$$file.tmp" "$$file"; then
+            echo "backup written: $$file"
+          else
+            echo "backup FAILED" >&2
+          fi
+          find /backups -name 'ntfymgr-*.sql.gz*' -mtime +14 -delete
+          sleep 86400
+        done
+
+volumes:
+  pgdata:

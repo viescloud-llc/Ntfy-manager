@@ -1,0 +1,114 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ntfy-manager-deployment
+  namespace: ntfy-manager
+  labels:
+    app: ntfy-manager
+spec:
+  # Exactly one replica: changes sent to ntfy are serialised inside the process,
+  # and the retry worker and reconciler must not run twice at once.
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ntfy-manager
+  template:
+    metadata:
+      labels:
+        app: ntfy-manager
+    spec:
+      containers:
+      - name: ntfy-manager-deployment
+        image: viescloud/ntfy-manager
+        imagePullPolicy: Always
+        ports:
+        - name: admin
+          containerPort: 8080
+        - name: publish
+          containerPort: 8081
+        resources:
+          limits:
+            memory: 256Mi
+          requests:
+            memory: 64Mi
+        envFrom:
+        - secretRef:
+            name: ntfy-manager-secret
+        livenessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+          initialDelaySeconds: 10
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /healthz
+            port: 8080
+          initialDelaySeconds: 5
+          periodSeconds: 10
+  # Recreate, not RollingUpdate: a rolling update would run the old and the new
+  # pod side by side for a moment, which breaks the one-replica rule above.
+  strategy:
+    type: Recreate
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ntfy-manager-service
+  namespace: ntfy-manager
+  labels:
+    app: ntfy-manager
+spec:
+  type: LoadBalancer
+  selector:
+    app: ntfy-manager
+  ports:
+  # Admin UI and management API. Keep this on the private network: do not route
+  # it from the public reverse proxy.
+  - name: admin
+    port: 80
+    targetPort: 8080
+    protocol: TCP
+  # Publishing API. This is the port the reverse proxy exposes to publishers.
+  - name: publish
+    port: 8081
+    targetPort: 8081
+    protocol: TCP
+  loadBalancerIP: '{{ vars.NTFY_MANAGER_LOAD_BALANCER_IP }}'
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: ntfy-manager-secret
+  namespace: ntfy-manager
+  labels:
+    app: ntfy-manager
+type: Opaque
+stringData:
+  # The image runs as a non-root user, so it listens on 8080 and 8081; the service
+  # exposes the admin port on 80.
+  ADMIN_ADDR: ':8080'
+  PUBLISH_ADDR: ':8081'
+  # -----------------------------------PostgreSQL configuration-----------------------------------
+  # The database must already exist: ntfy-manager creates its tables, not the database.
+  DB_HOST: '{{ secrets.POSTGRES_IPV4 }}'
+  DB_PORT: '{{ secrets.POSTGRES_PORT }}'
+  DB_NAME: '{{ secrets.POSTGRES_DB_NAME }}'
+  DB_USER: '{{ secrets.POSTGRES_USERNAME }}'
+  DB_PASSWORD: '{{ secrets.POSTGRES_PASSWORD }}'
+  # Unset: TLS is tried first, then plain. Set to 'disable' or 'require' to force one.
+  # DB_SSLMODE: 'disable'
+  # -----------------------------------Encryption-----------------------------------
+  # Encrypts the stored ntfy credentials and signs admin sessions. At least 32 characters:
+  #   openssl rand -base64 48
+  # Set once and keep. To change it, use the rotate-secret command (see README).
+  APP_SECRET: '{{ secrets.NTFY_MANAGER_APP_SECRET }}'
+  # -----------------------------------Reverse proxy configuration-----------------------------------
+  # Believe CF-Connecting-IP / X-Real-IP / X-Forwarded-For for the client address
+  # (login throttling, IP allowlist rules, audit log). Only correct while every
+  # request arrives through the reverse proxy.
+  TRUST_PROXY: 'true'
+  # Largest accepted publish body (attachments included), in MB.
+  MAX_BODY_MB: '20'

@@ -1,0 +1,848 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"ntfy-manager/internal/manager"
+	"ntfy-manager/internal/ntfy"
+	"ntfy-manager/internal/publish"
+	"ntfy-manager/internal/secret"
+	"ntfy-manager/internal/store"
+)
+
+// optional distinguishes "field absent" from "field set to null" in PATCH bodies.
+type optional[T any] struct {
+	Set   bool
+	Value *T
+}
+
+func (o *optional[T]) UnmarshalJSON(data []byte) error {
+	o.Set = true
+	if string(data) == "null" {
+		o.Value = nil
+		return nil
+	}
+	o.Value = new(T)
+	return json.Unmarshal(data, o.Value)
+}
+
+func trimmed(p *string) *string {
+	if p == nil {
+		return nil
+	}
+	v := strings.TrimSpace(*p)
+	return &v
+}
+
+// ---- dashboard and metadata ----
+
+func (s *Server) meta(w http.ResponseWriter, r *http.Request) error {
+	modes := []map[string]string{}
+	for _, m := range []string{publish.SenderHidden, publish.SenderTag, publish.SenderTitlePrefix, publish.SenderTitleSuffix,
+		publish.SenderBodyHeader, publish.SenderBodyFooter, publish.SenderCustom} {
+		modes = append(modes, map[string]string{"mode": m, "default_template": publish.SenderModes[m]})
+	}
+	return ok(w, map[string]any{"features": publish.AllFeatures, "sender_modes": modes, "key_prefix": publish.KeyPrefix})
+}
+
+func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) error {
+	ctx := r.Context()
+	out := map[string]any{}
+	var users, topics, publishers, rules, pending, published, rejected int
+	err := s.Pool.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM users), (SELECT count(*) FROM topics), (SELECT count(*) FROM publishers),
+		(SELECT count(*) FROM rules WHERE enabled),
+		(SELECT count(*) FROM users WHERE status <> 'active') + (SELECT count(*) FROM grants WHERE status <> 'active')
+			+ (SELECT count(*) FROM topics WHERE status = 'deleting'),
+		(SELECT count(*) FROM audit_log WHERE action = 'publish' AND result = 'ok' AND ts > now() - interval '24 hours'),
+		(SELECT count(*) FROM audit_log WHERE action = 'publish' AND result <> 'ok' AND ts > now() - interval '24 hours')`).
+		Scan(&users, &topics, &publishers, &rules, &pending, &published, &rejected)
+	if err != nil {
+		return err
+	}
+	out["counts"] = map[string]int{"users": users, "topics": topics, "publishers": publishers, "rules": rules,
+		"pending": pending, "published_24h": published, "rejected_24h": rejected}
+
+	status := map[string]any{"configured": false, "reachable": false}
+	if conn, err := s.Mgr.Conn(ctx); err != nil {
+		status["error"] = err.Error()
+	} else {
+		status["configured"] = true
+		status["base_url"] = conn.Settings.BaseURL
+		hctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if err := conn.Client.Health(hctx); err != nil {
+			status["error"] = err.Error()
+		} else {
+			status["reachable"] = true
+		}
+		cancel()
+	}
+	out["ntfy"] = status
+
+	last, err := store.One[manager.ReconcileRun](ctx, s.Pool, "SELECT * FROM reconcile_runs ORDER BY id DESC LIMIT 1")
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		return err
+	}
+	out["last_reconcile"] = last
+	recent, err := store.Many[store.AuditEntry](ctx, s.Pool, "SELECT * FROM audit_log ORDER BY id DESC LIMIT 12")
+	if err != nil {
+		return err
+	}
+	out["recent"] = recent
+	return ok(w, out)
+}
+
+// ---- settings ----
+
+func (s *Server) getNtfy(w http.ResponseWriter, r *http.Request) error {
+	settings, err := s.Mgr.Settings(r.Context())
+	if err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"settings": settings, "secret_mismatch": s.Mgr.SecretMismatch(),
+		"publisher_account": manager.PublisherAccount, "tested_version": ntfy.TestedVersion})
+}
+
+func (s *Server) testNtfy(w http.ResponseWriter, r *http.Request) error {
+	var in manager.ConnInput
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	return ok(w, s.Mgr.TestConnection(r.Context(), in))
+}
+
+func (s *Server) putNtfy(w http.ResponseWriter, r *http.Request) error {
+	var in manager.ConnInput
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	rep, err := s.Mgr.SaveConnection(r.Context(), s.actor(r), in)
+	if err != nil {
+		return err
+	}
+	return ok(w, rep)
+}
+
+func (s *Server) getGeneral(w http.ResponseWriter, r *http.Request) error {
+	g, err := s.Mgr.General(r.Context())
+	if err != nil {
+		return err
+	}
+	return ok(w, g)
+}
+
+func (s *Server) putGeneral(w http.ResponseWriter, r *http.Request) error {
+	g, err := s.Mgr.General(r.Context())
+	if err != nil {
+		return err
+	}
+	if err := readJSON(r, &g); err != nil {
+		return err
+	}
+	if err := publish.ValidateSender(&g.Sender); err != nil {
+		return bad(err.Error())
+	}
+	if err := s.Mgr.SaveGeneral(r.Context(), s.actor(r), g); err != nil {
+		return err
+	}
+	return ok(w, g)
+}
+
+// ---- users ----
+
+func (s *Server) listUsers(w http.ResponseWriter, r *http.Request) error {
+	rows, err := store.Many[store.User](r.Context(), s.Pool, "SELECT "+store.UserColumns+" FROM users u ORDER BY lower(u.name)")
+	if err != nil {
+		return err
+	}
+	return ok(w, rows)
+}
+
+func (s *Server) loadUser(ctx context.Context, id string) (*store.User, error) {
+	return store.One[store.User](ctx, s.Pool, "SELECT "+store.UserColumns+" FROM users u WHERE u.id = $1", id)
+}
+
+func (s *Server) subscribeInfo(ctx context.Context) map[string]any {
+	info := map[string]any{}
+	if settings, err := s.Mgr.Settings(ctx); err == nil && settings != nil {
+		info["ntfy_url"] = settings.PublicURL
+	}
+	return info
+}
+
+func (s *Server) getUser(w http.ResponseWriter, r *http.Request) error {
+	ctx := r.Context()
+	u, err := s.loadUser(ctx, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	grants, err := store.Many[store.Grant](ctx, s.Pool, store.GrantSelect+" WHERE g.user_id = $1 ORDER BY lower(t.name)", u.ID)
+	if err != nil {
+		return err
+	}
+	tokens, err := store.Many[store.UserToken](ctx, s.Pool, "SELECT * FROM user_tokens WHERE user_id = $1 ORDER BY created_at", u.ID)
+	if err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"user": u, "grants": grants, "tokens": tokens, "subscribe": s.subscribeInfo(ctx)})
+}
+
+func (s *Server) createUser(w http.ResponseWriter, r *http.Request) error {
+	var in manager.NewUser
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	u, password, err := s.Mgr.CreateUser(r.Context(), s.actor(r), in)
+	if err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"user": u, "password": password, "subscribe": s.subscribeInfo(r.Context())})
+}
+
+func (s *Server) updateUser(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		Name *string `json:"name"`
+		Note *string `json:"note"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	in.Name = trimmed(in.Name)
+	if in.Name != nil && *in.Name == "" {
+		return bad("name is required")
+	}
+	ctx := r.Context()
+	tag, err := s.Pool.Exec(ctx, "UPDATE users SET name = COALESCE($2, name), note = COALESCE($3, note), updated_at = now() WHERE id = $1",
+		r.PathValue("id"), in.Name, in.Note)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	u, err := s.loadUser(ctx, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	store.Audit(ctx, s.Pool, s.actor(r), "user.update", "user", u.ID, u.NtfyUsername, store.ResultOK, nil)
+	return ok(w, u)
+}
+
+func (s *Server) deleteUser(w http.ResponseWriter, r *http.Request) error {
+	keep := r.URL.Query().Get("keep_in_ntfy") == "true"
+	if err := s.Mgr.DeleteUser(r.Context(), s.actor(r), r.PathValue("id"), keep); err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"ok": true})
+}
+
+func (s *Server) resetPassword(w http.ResponseWriter, r *http.Request) error {
+	password, err := s.Mgr.ResetPassword(r.Context(), s.actor(r), r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"password": password, "subscribe": s.subscribeInfo(r.Context())})
+}
+
+func (s *Server) issueToken(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		Label     string     `json:"label"`
+		ExpiresAt *time.Time `json:"expires_at"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	row, token, err := s.Mgr.IssueToken(r.Context(), s.actor(r), r.PathValue("id"), in.Label, in.ExpiresAt)
+	if err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"token": token, "record": row, "subscribe": s.subscribeInfo(r.Context())})
+}
+
+func (s *Server) revokeToken(w http.ResponseWriter, r *http.Request) error {
+	if err := s.Mgr.RevokeToken(r.Context(), s.actor(r), r.PathValue("id"), r.PathValue("token")); err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"ok": true})
+}
+
+// ---- topics ----
+
+func (s *Server) loadTopic(ctx context.Context, id string) (*store.Topic, error) {
+	return store.One[store.Topic](ctx, s.Pool, "SELECT "+store.TopicColumns+" FROM topics t WHERE t.id = $1", id)
+}
+
+func (s *Server) listTopics(w http.ResponseWriter, r *http.Request) error {
+	rows, err := store.Many[store.Topic](r.Context(), s.Pool, "SELECT "+store.TopicColumns+" FROM topics t ORDER BY lower(t.name)")
+	if err != nil {
+		return err
+	}
+	return ok(w, rows)
+}
+
+func (s *Server) getTopic(w http.ResponseWriter, r *http.Request) error {
+	ctx := r.Context()
+	t, err := s.loadTopic(ctx, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	grants, err := store.Many[store.Grant](ctx, s.Pool, store.GrantSelect+" WHERE g.topic_id = $1 ORDER BY lower(u.name)", t.ID)
+	if err != nil {
+		return err
+	}
+	perms, err := store.Many[store.Permission](ctx, s.Pool, store.PermissionSelect+" WHERE pp.topic_id = $1 ORDER BY lower(p.name)", t.ID)
+	if err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"topic": t, "grants": grants, "permissions": perms, "subscribe": s.subscribeInfo(ctx)})
+}
+
+func (s *Server) createTopic(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		Name         string        `json:"name"`
+		Description  string        `json:"description"`
+		Owner        string        `json:"owner"`
+		NtfyName     string        `json:"ntfy_name"` // set to import an existing topic under its current name
+		DefaultTitle *bool         `json:"default_title"`
+		Sender       *store.Sender `json:"sender"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	in.Name = strings.TrimSpace(in.Name)
+	in.NtfyName = strings.TrimSpace(in.NtfyName)
+	if in.Name == "" {
+		return bad("name is required")
+	}
+	if err := publish.ValidateSender(in.Sender); err != nil {
+		return bad(err.Error())
+	}
+	origin := "generated"
+	if in.NtfyName != "" {
+		if !manager.ValidTopicName(in.NtfyName) {
+			return bad("an ntfy topic name may only contain letters, digits, - and _ (64 at most)")
+		}
+		origin = "imported"
+	} else {
+		in.NtfyName = manager.GenerateTopicName(in.Name)
+	}
+	if strings.TrimSpace(in.Owner) == "" {
+		in.Owner = adminFrom(r.Context()).Username
+	}
+	defaultTitle := in.DefaultTitle == nil || *in.DefaultTitle
+	ctx := r.Context()
+	var id string
+	err := s.Pool.QueryRow(ctx, `INSERT INTO topics (name, ntfy_name, description, owner, origin, default_title, sender)
+		VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+		in.Name, in.NtfyName, in.Description, strings.TrimSpace(in.Owner), origin, defaultTitle, in.Sender).Scan(&id)
+	if store.IsUnique(err) {
+		return bad("a topic with that ntfy name is already managed")
+	}
+	if err != nil {
+		return err
+	}
+	t, err := s.loadTopic(ctx, id)
+	if err != nil {
+		return err
+	}
+	store.Audit(ctx, s.Pool, s.actor(r), "topic.create", "topic", t.ID, t.Name, store.ResultOK, map[string]any{"ntfy_name": t.NtfyName, "origin": origin})
+	return ok(w, t)
+}
+
+func (s *Server) updateTopic(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		Name         *string                `json:"name"`
+		Description  *string                `json:"description"`
+		Owner        *string                `json:"owner"`
+		Status       *string                `json:"status"`
+		DefaultTitle *bool                  `json:"default_title"`
+		Sender       optional[store.Sender] `json:"sender"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	in.Name = trimmed(in.Name)
+	if in.Name != nil && *in.Name == "" {
+		return bad("name is required")
+	}
+	if in.Status != nil && *in.Status != "active" && *in.Status != "disabled" {
+		return bad("status must be active or disabled")
+	}
+	if err := publish.ValidateSender(in.Sender.Value); err != nil {
+		return bad(err.Error())
+	}
+	ctx := r.Context()
+	id := r.PathValue("id")
+	tag, err := s.Pool.Exec(ctx, `UPDATE topics SET name = COALESCE($2, name), description = COALESCE($3, description),
+		owner = COALESCE($4, owner), status = COALESCE($5, status), default_title = COALESCE($6, default_title),
+		sender = CASE WHEN $7 THEN $8::jsonb ELSE sender END, updated_at = now()
+		WHERE id = $1 AND status <> 'deleting'`,
+		id, in.Name, in.Description, in.Owner, in.Status, in.DefaultTitle, in.Sender.Set, in.Sender.Value)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	t, err := s.loadTopic(ctx, id)
+	if err != nil {
+		return err
+	}
+	detail := map[string]any{}
+	if in.Status != nil {
+		detail["status"] = *in.Status
+	}
+	store.Audit(ctx, s.Pool, s.actor(r), "topic.update", "topic", t.ID, t.Name, store.ResultOK, detail)
+	return ok(w, t)
+}
+
+func (s *Server) deleteTopic(w http.ResponseWriter, r *http.Request) error {
+	if err := s.Mgr.DeleteTopic(r.Context(), s.actor(r), r.PathValue("id")); err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"ok": true})
+}
+
+// testTopic sends a message to a topic as the logged-in admin, to check delivery end to end.
+func (s *Server) testTopic(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		Title   string `json:"title"`
+		Message string `json:"message"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	ctx := r.Context()
+	t, err := s.loadTopic(ctx, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	conn, err := s.Mgr.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	m := &publish.Message{Topic: t.NtfyName, Title: strings.TrimSpace(in.Title), Text: strings.TrimSpace(in.Message), Tags: []string{"test_tube"}}
+	if m.Text == "" {
+		m.Text = "Test message from ntfy-manager"
+	}
+	if m.Title == "" {
+		m.Title = t.Name
+	}
+	method, path, header, body := m.Render()
+	resp, err := conn.Client.Publish(ctx, conn.Publisher, ntfy.PublishRequest{Method: method, Path: path, Header: header, Body: body})
+	detail := map[string]any{"ntfy_topic": t.NtfyName}
+	if err == nil && (resp.Status < 200 || resp.Status >= 300) {
+		err = &ntfy.APIError{HTTP: resp.Status, Message: strings.TrimSpace(string(resp.Body))}
+	}
+	if err != nil {
+		detail["reason"] = err.Error()
+		store.Audit(ctx, s.Pool, s.actor(r), "publish.test", "topic", t.ID, t.Name, store.ResultError, detail)
+		return err
+	}
+	store.Audit(ctx, s.Pool, s.actor(r), "publish.test", "topic", t.ID, t.Name, store.ResultOK, detail)
+	return ok(w, map[string]any{"ok": true})
+}
+
+// ---- read grants ----
+
+func (s *Server) putGrant(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		UserID  string `json:"user_id"`
+		TopicID string `json:"topic_id"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	g, err := s.Mgr.Grant(r.Context(), s.actor(r), in.UserID, in.TopicID)
+	if err != nil {
+		return err
+	}
+	return ok(w, g)
+}
+
+func (s *Server) deleteGrant(w http.ResponseWriter, r *http.Request) error {
+	if err := s.Mgr.Revoke(r.Context(), s.actor(r), r.PathValue("user"), r.PathValue("topic")); err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"ok": true})
+}
+
+// ---- publishers ----
+
+func (s *Server) loadPublisher(ctx context.Context, id string) (*store.Publisher, error) {
+	return store.One[store.Publisher](ctx, s.Pool, "SELECT "+store.PublisherColumns+" FROM publishers p WHERE p.id = $1", id)
+}
+
+func (s *Server) listPublishers(w http.ResponseWriter, r *http.Request) error {
+	rows, err := store.Many[store.Publisher](r.Context(), s.Pool, "SELECT "+store.PublisherColumns+" FROM publishers p ORDER BY lower(p.name)")
+	if err != nil {
+		return err
+	}
+	return ok(w, rows)
+}
+
+func (s *Server) getPublisher(w http.ResponseWriter, r *http.Request) error {
+	ctx := r.Context()
+	p, err := s.loadPublisher(ctx, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	perms, err := store.Many[store.Permission](ctx, s.Pool, store.PermissionSelect+" WHERE pp.publisher_id = $1 ORDER BY lower(t.name)", p.ID)
+	if err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"publisher": p, "permissions": perms})
+}
+
+func (s *Server) createPublisher(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		Name        string        `json:"name"`
+		Description string        `json:"description"`
+		AllTopics   bool          `json:"all_topics"`
+		ExpiresAt   *time.Time    `json:"expires_at"`
+		Sender      *store.Sender `json:"sender"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	in.Name = strings.TrimSpace(in.Name)
+	if in.Name == "" || len(in.Name) > 100 {
+		return bad("name is required (100 characters at most)")
+	}
+	if err := publish.ValidateSender(in.Sender); err != nil {
+		return bad(err.Error())
+	}
+	key, keyID := publish.NewKey()
+	ctx := r.Context()
+	var id string
+	err := s.Pool.QueryRow(ctx, `INSERT INTO publishers (name, description, key_id, key_hash, all_topics, expires_at, sender)
+		VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+		in.Name, in.Description, keyID, secret.HashKey(key), in.AllTopics, in.ExpiresAt, in.Sender).Scan(&id)
+	if store.IsUnique(err) {
+		return bad("a publisher with that name already exists")
+	}
+	if err != nil {
+		return err
+	}
+	p, err := s.loadPublisher(ctx, id)
+	if err != nil {
+		return err
+	}
+	store.Audit(ctx, s.Pool, s.actor(r), "publisher.create", "publisher", p.ID, p.Name, store.ResultOK, map[string]any{"all_topics": p.AllTopics})
+	return ok(w, map[string]any{"publisher": p, "key": key})
+}
+
+func (s *Server) updatePublisher(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		Name        *string                `json:"name"`
+		Description *string                `json:"description"`
+		Status      *string                `json:"status"`
+		AllTopics   *bool                  `json:"all_topics"`
+		ExpiresAt   optional[time.Time]    `json:"expires_at"`
+		Sender      optional[store.Sender] `json:"sender"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	in.Name = trimmed(in.Name)
+	if in.Name != nil && (*in.Name == "" || len(*in.Name) > 100) {
+		return bad("name is required (100 characters at most)")
+	}
+	if in.Status != nil && *in.Status != "active" && *in.Status != "disabled" {
+		return bad("status must be active or disabled")
+	}
+	if err := publish.ValidateSender(in.Sender.Value); err != nil {
+		return bad(err.Error())
+	}
+	ctx := r.Context()
+	id := r.PathValue("id")
+	tag, err := s.Pool.Exec(ctx, `UPDATE publishers SET name = COALESCE($2, name), description = COALESCE($3, description),
+		status = COALESCE($4, status), all_topics = COALESCE($5, all_topics),
+		expires_at = CASE WHEN $6 THEN $7::timestamptz ELSE expires_at END,
+		sender = CASE WHEN $8 THEN $9::jsonb ELSE sender END, updated_at = now() WHERE id = $1`,
+		id, in.Name, in.Description, in.Status, in.AllTopics, in.ExpiresAt.Set, in.ExpiresAt.Value, in.Sender.Set, in.Sender.Value)
+	if store.IsUnique(err) {
+		return bad("a publisher with that name already exists")
+	}
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	p, err := s.loadPublisher(ctx, id)
+	if err != nil {
+		return err
+	}
+	detail := map[string]any{"status": p.Status, "all_topics": p.AllTopics}
+	store.Audit(ctx, s.Pool, s.actor(r), "publisher.update", "publisher", p.ID, p.Name, store.ResultOK, detail)
+	return ok(w, p)
+}
+
+func (s *Server) deletePublisher(w http.ResponseWriter, r *http.Request) error {
+	ctx := r.Context()
+	p, err := s.loadPublisher(ctx, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	if _, err := s.Pool.Exec(ctx, "DELETE FROM publishers WHERE id = $1", p.ID); err != nil {
+		return err
+	}
+	store.Audit(ctx, s.Pool, s.actor(r), "publisher.delete", "publisher", p.ID, p.Name, store.ResultOK, nil)
+	return ok(w, map[string]any{"ok": true})
+}
+
+func (s *Server) rotateKey(w http.ResponseWriter, r *http.Request) error {
+	ctx := r.Context()
+	key, keyID := publish.NewKey()
+	tag, err := s.Pool.Exec(ctx, "UPDATE publishers SET key_id = $2, key_hash = $3, updated_at = now() WHERE id = $1",
+		r.PathValue("id"), keyID, secret.HashKey(key))
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return store.ErrNotFound
+	}
+	p, err := s.loadPublisher(ctx, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	store.Audit(ctx, s.Pool, s.actor(r), "publisher.rotate_key", "publisher", p.ID, p.Name, store.ResultOK, nil)
+	return ok(w, map[string]any{"publisher": p, "key": key})
+}
+
+// ---- publish permissions ----
+
+func (s *Server) putPermission(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		PublisherID string        `json:"publisher_id"`
+		TopicID     string        `json:"topic_id"`
+		Sender      *store.Sender `json:"sender"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	if err := publish.ValidateSender(in.Sender); err != nil {
+		return bad(err.Error())
+	}
+	ctx := r.Context()
+	_, err := s.Pool.Exec(ctx, `INSERT INTO publish_permissions (publisher_id, topic_id, sender) VALUES ($1, $2, $3)
+		ON CONFLICT (publisher_id, topic_id) DO UPDATE SET sender = EXCLUDED.sender`, in.PublisherID, in.TopicID, in.Sender)
+	if err != nil {
+		return err
+	}
+	perm, err := store.One[store.Permission](ctx, s.Pool, store.PermissionSelect+" WHERE pp.publisher_id = $1 AND pp.topic_id = $2", in.PublisherID, in.TopicID)
+	if err != nil {
+		return err
+	}
+	store.Audit(ctx, s.Pool, s.actor(r), "permission.set", "topic", perm.TopicID, perm.TopicName, store.ResultOK,
+		map[string]any{"publisher": perm.PublisherName, "topic": perm.NtfyTopic})
+	return ok(w, perm)
+}
+
+func (s *Server) deletePermission(w http.ResponseWriter, r *http.Request) error {
+	ctx := r.Context()
+	perm, err := store.One[store.Permission](ctx, s.Pool, store.PermissionSelect+" WHERE pp.publisher_id = $1 AND pp.topic_id = $2",
+		r.PathValue("publisher"), r.PathValue("topic"))
+	if err != nil {
+		return err
+	}
+	if _, err := s.Pool.Exec(ctx, "DELETE FROM publish_permissions WHERE publisher_id = $1 AND topic_id = $2", perm.PublisherID, perm.TopicID); err != nil {
+		return err
+	}
+	store.Audit(ctx, s.Pool, s.actor(r), "permission.revoke", "topic", perm.TopicID, perm.TopicName, store.ResultOK,
+		map[string]any{"publisher": perm.PublisherName, "topic": perm.NtfyTopic})
+	return ok(w, map[string]any{"ok": true})
+}
+
+// ---- rules ----
+
+func (s *Server) listRules(w http.ResponseWriter, r *http.Request) error {
+	rows, err := store.Many[store.Rule](r.Context(), s.Pool, store.RuleSelect+" ORDER BY r.position, r.created_at")
+	if err != nil {
+		return err
+	}
+	return ok(w, rows)
+}
+
+type ruleInput struct {
+	Name        *string          `json:"name"`
+	Type        *string          `json:"type"`
+	Config      json.RawMessage  `json:"config"`
+	TopicID     optional[string] `json:"topic_id"`
+	PublisherID optional[string] `json:"publisher_id"`
+	Enabled     *bool            `json:"enabled"`
+	Position    *int             `json:"position"`
+}
+
+func emptyToNil(o optional[string]) *string {
+	if o.Value == nil || *o.Value == "" {
+		return nil
+	}
+	return o.Value
+}
+
+func (s *Server) createRule(w http.ResponseWriter, r *http.Request) error {
+	var in ruleInput
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	in.Name = trimmed(in.Name)
+	if in.Name == nil || *in.Name == "" || in.Type == nil {
+		return bad("a rule needs a name and a type")
+	}
+	if err := publish.ValidateRule(*in.Type, in.Config); err != nil {
+		return bad(err.Error())
+	}
+	enabled := in.Enabled == nil || *in.Enabled
+	position := 100
+	if in.Position != nil {
+		position = *in.Position
+	}
+	ctx := r.Context()
+	var id string
+	err := s.Pool.QueryRow(ctx, `INSERT INTO rules (name, type, config, topic_id, publisher_id, enabled, position)
+		VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+		*in.Name, *in.Type, in.Config, emptyToNil(in.TopicID), emptyToNil(in.PublisherID), enabled, position).Scan(&id)
+	if err != nil {
+		return err
+	}
+	return s.ruleResult(w, r, id, "rule.create")
+}
+
+func (s *Server) updateRule(w http.ResponseWriter, r *http.Request) error {
+	var in ruleInput
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	ctx := r.Context()
+	id := r.PathValue("id")
+	current, err := store.One[store.Rule](ctx, s.Pool, store.RuleSelect+" WHERE r.id = $1", id)
+	if err != nil {
+		return err
+	}
+	in.Name = trimmed(in.Name)
+	if in.Name != nil && *in.Name == "" {
+		return bad("a rule needs a name")
+	}
+	if in.Type != nil && *in.Type != current.Type {
+		return bad("a rule's type cannot be changed; create a new rule instead")
+	}
+	if in.Config != nil {
+		if err := publish.ValidateRule(current.Type, in.Config); err != nil {
+			return bad(err.Error())
+		}
+	}
+	_, err = s.Pool.Exec(ctx, `UPDATE rules SET name = COALESCE($2, name), config = COALESCE($3, config),
+		topic_id = CASE WHEN $4 THEN $5::uuid ELSE topic_id END,
+		publisher_id = CASE WHEN $6 THEN $7::uuid ELSE publisher_id END,
+		enabled = COALESCE($8, enabled), position = COALESCE($9, position), updated_at = now() WHERE id = $1`,
+		id, in.Name, in.Config, in.TopicID.Set, emptyToNil(in.TopicID), in.PublisherID.Set, emptyToNil(in.PublisherID), in.Enabled, in.Position)
+	if err != nil {
+		return err
+	}
+	return s.ruleResult(w, r, id, "rule.update")
+}
+
+func (s *Server) ruleResult(w http.ResponseWriter, r *http.Request, id, action string) error {
+	rule, err := store.One[store.Rule](r.Context(), s.Pool, store.RuleSelect+" WHERE r.id = $1", id)
+	if err != nil {
+		return err
+	}
+	store.Audit(r.Context(), s.Pool, s.actor(r), action, "rule", rule.ID, rule.Name, store.ResultOK,
+		map[string]any{"type": rule.Type, "enabled": rule.Enabled, "config": rule.Config})
+	return ok(w, rule)
+}
+
+func (s *Server) deleteRule(w http.ResponseWriter, r *http.Request) error {
+	ctx := r.Context()
+	rule, err := store.One[store.Rule](ctx, s.Pool, store.RuleSelect+" WHERE r.id = $1", r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	if _, err := s.Pool.Exec(ctx, "DELETE FROM rules WHERE id = $1", rule.ID); err != nil {
+		return err
+	}
+	store.Audit(ctx, s.Pool, s.actor(r), "rule.delete", "rule", rule.ID, rule.Name, store.ResultOK, map[string]any{"type": rule.Type})
+	return ok(w, map[string]any{"ok": true})
+}
+
+// ---- audit log ----
+
+func (s *Server) listAudit(w http.ResponseWriter, r *http.Request) error {
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit < 1 || limit > 200 {
+		limit = 50
+	}
+	before, _ := strconv.ParseInt(q.Get("before"), 10, 64)
+	// category narrows to a group of actions: publish, or everything else.
+	rows, err := store.Many[store.AuditEntry](r.Context(), s.Pool, `SELECT * FROM audit_log
+		WHERE ($1 = 0 OR id < $1)
+		AND ($2 = '' OR result = $2)
+		AND ($3 = '' OR actor_type = $3)
+		AND ($4 = '' OR action = $4 OR action LIKE $4 || '.%')
+		AND ($5 = '' OR actor_name ILIKE '%' || $5 || '%' OR target_name ILIKE '%' || $5 || '%' OR action ILIKE '%' || $5 || '%' OR ip = $5)
+		ORDER BY id DESC LIMIT $6`,
+		before, q.Get("result"), q.Get("actor_type"), q.Get("action"), strings.TrimSpace(q.Get("q")), limit+1)
+	if err != nil {
+		return err
+	}
+	more := len(rows) > limit
+	if more {
+		rows = rows[:limit]
+	}
+	return ok(w, map[string]any{"entries": rows, "more": more})
+}
+
+// ---- reconcile ----
+
+func (s *Server) listReconcile(w http.ResponseWriter, r *http.Request) error {
+	runs, err := store.Many[manager.ReconcileRun](r.Context(), s.Pool, "SELECT * FROM reconcile_runs ORDER BY id DESC LIMIT 20")
+	if err != nil {
+		return err
+	}
+	return ok(w, runs)
+}
+
+func (s *Server) runReconcile(w http.ResponseWriter, r *http.Request) error {
+	run, err := s.Mgr.Reconcile(r.Context(), "manual")
+	if err != nil {
+		return err
+	}
+	result, detail := store.ResultOK, map[string]any{"repaired": run.Repaired, "reported": run.Reported}
+	if !run.OK {
+		result, detail["error"] = store.ResultError, run.Error
+	}
+	store.Audit(r.Context(), s.Pool, s.actor(r), "reconcile.run", "ntfy", "", "reconcile", result, detail)
+	return ok(w, run)
+}
+
+func (s *Server) listUnmanaged(w http.ResponseWriter, r *http.Request) error {
+	users, err := s.Mgr.Unmanaged(r.Context())
+	if err != nil {
+		return err
+	}
+	return ok(w, users)
+}
+
+func (s *Server) adopt(w http.ResponseWriter, r *http.Request) error {
+	var in struct {
+		Username string `json:"username"`
+		Name     string `json:"name"`
+	}
+	if err := readJSON(r, &in); err != nil {
+		return err
+	}
+	u, notes, err := s.Mgr.Adopt(r.Context(), s.actor(r), in.Username, in.Name)
+	if err != nil {
+		return err
+	}
+	return ok(w, map[string]any{"user": u, "changes": notes})
+}

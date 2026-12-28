@@ -1,0 +1,11 @@
+.git
+.claude
+.env
+bin
+backups
+test
+web/node_modules
+web/dist
+*.md
+.gitea
+k8s
